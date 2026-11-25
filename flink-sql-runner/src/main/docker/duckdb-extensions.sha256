@@ -1,0 +1,13 @@
+# SHA-256 of the DuckDB extensions in the runner image, as extensions.duckdb.org serves them.
+# The Dockerfile installs the extensions listed here for its DuckDB version and platform. DuckDB
+# can publish a new build of an extension under the same URL, so it refuses a download that does
+# not match.
+# scripts/update-duckdb-extension-checksums.sh rewrites this file.
+a561747e1f194a8f1e46d0ea057f765ce0f10d3a3bbb33e7593d99fcc645f14d  v2.0.1/linux_amd64/iceberg.duckdb_extension.gz
+1ea2eadcc163c8e6499b63626c94e033f08c917dc563b734b6ca609fa5858b41  v2.0.1/linux_amd64/avro.duckdb_extension.gz
+c88a9686336b93d2cde3ef574ad7101f1c7be5396a2af8a6eb53c9cad1db2dc2  v2.0.1/linux_amd64/httpfs.duckdb_extension.gz
+ccf5f0f1ee3d39e66b5008771c94350e6c4f31ee2627d48ee3ea25bfa22ea4e4  v2.0.1/linux_amd64/aws.duckdb_extension.gz
+13c27c77abc62d47a44856fae6a9f881873bc2c85e032c4a6db5efa6e603e4e6  v2.0.1/linux_arm64/iceberg.duckdb_extension.gz
+ad036587cf8a85bd5555076e717cccc70ab138fa0cfec07259e676de32354c34  v2.0.1/linux_arm64/avro.duckdb_extension.gz
+8ec5abca653685519743ebb6bc480b693b14860c49bf1bca9603108ae837aadd  v2.0.1/linux_arm64/httpfs.duckdb_extension.gz
+e6b8a90f686cef4754a3defa17f4023bcc33d90873f08a5a3c83a868805dd945  v2.0.1/linux_arm64/aws.duckdb_extension.gz

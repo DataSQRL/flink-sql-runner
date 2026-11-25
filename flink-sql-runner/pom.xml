@@ -142,6 +142,12 @@
 
     <dependency>
       <groupId>com.datasqrl.flinkrunner</groupId>
+      <artifactId>duckdb-connector</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>com.datasqrl.flinkrunner</groupId>
       <artifactId>kafka-safe-connector</artifactId>
       <version>${project.version}</version>
     </dependency>
@@ -485,6 +491,13 @@
                   <excludes>
                     <exclude>org/apache/flink/runtime/metrics/groups/InternalSourceSplitMetricGroup</exclude>
                     <exclude>org/apache/flink/streaming/api/operators/SourceOperator**</exclude>
+                  </excludes>
+                </filter>
+                <!-- The jar runs in the Linux image and on developers' Macs, so drop only DuckDB's Windows native. -->
+                <filter>
+                  <artifact>org.duckdb:duckdb_jdbc</artifact>
+                  <excludes>
+                    <exclude>libduckdb_java.so_windows_*</exclude>
                   </excludes>
                 </filter>
                 <filter>

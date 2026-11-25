@@ -31,6 +31,7 @@
 
   <modules>
     <module>datagen-connectors</module>
+    <module>duckdb-connector</module>
     <module>kafka-safe-connector</module>
     <module>postgresql-connector</module>
   </modules>
