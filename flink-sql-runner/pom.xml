@@ -67,6 +67,15 @@
       <scope>provided</scope>
     </dependency>
 
+    <!-- FIXME: Required to compile the FLINK-41747 patch, which is repackaged into
+          flink-table-runtime for the image, remove when we updated to a Flink version that contains the fix -->
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-runtime</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+
     <dependency>
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-s3-fs-hadoop</artifactId>
@@ -562,6 +571,28 @@
               </artifactItems>
             </configuration>
           </execution>
+          <!-- FIXME: Unpacks flink-table-runtime to repackage it with the FLINK-41747 patch,
+                remove when we updated to a Flink version that contains the fix -->
+          <execution>
+            <id>unpack-flink-table-runtime-without-patched-classes</id>
+            <goals>
+              <goal>unpack</goal>
+            </goals>
+            <phase>prepare-package</phase>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>org.apache.flink</groupId>
+                  <artifactId>flink-table-runtime</artifactId>
+                  <version>${flink.version}</version>
+                  <type>jar</type>
+                  <overWrite>true</overWrite>
+                  <outputDirectory>${project.build.directory}/flink-table-runtime-temp</outputDirectory>
+                  <excludes>org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class</excludes>
+                </artifactItem>
+              </artifactItems>
+            </configuration>
+          </execution>
           <execution>
             <id>copy-s3-fs-hadoop</id>
             <goals>
@@ -686,6 +717,23 @@
             <configuration>
               <target>
                 <jar basedir="${project.build.directory}/iceberg-aws-bundle-temp" destfile="${project.build.directory}/iceberg-aws-bundle-${iceberg.version}.jar"/>
+              </target>
+            </configuration>
+          </execution>
+          <execution>
+            <!-- FIXME: Repackage flink-table-runtime with the FLINK-41747 patch, which the image puts in place
+                  of the original JAR, remove when we updated to a Flink version that contains the fix -->
+            <id>repack-flink-table-runtime</id>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <phase>prepare-package</phase>
+            <configuration>
+              <target>
+                <copy failonerror="true" todir="${project.build.directory}/flink-table-runtime-temp">
+                  <fileset dir="${project.build.outputDirectory}" includes="org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class"/>
+                </copy>
+                <jar basedir="${project.build.directory}/flink-table-runtime-temp" destfile="${project.build.directory}/flink-table-runtime-${flink.version}.jar" filesetmanifest="merge"/>
               </target>
             </configuration>
           </execution>
