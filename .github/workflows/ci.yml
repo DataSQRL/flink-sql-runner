@@ -40,10 +40,12 @@ jobs:
       - name: Setup JDK
         uses: ./.github/actions/setup-jdk
 
+      # validate caches the formatters Spotless loads at runtime, which go-offline misses.
       - name: Download dependencies
         run: |
           mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline de.qaware.maven:go-offline-maven-plugin:1.2.8:resolve-dependencies
           mvn -B -f flink-sql-runner/pom.xml org.apache.maven.plugins:maven-resources-plugin:3.3.1:resources
+          mvn -B validate
 
       - name: Get project version
         id: version
