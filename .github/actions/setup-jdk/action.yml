@@ -1,5 +1,5 @@
 name: 'Setup JDK'
-description: 'Sets up JDK 17 with Maven caching'
+description: 'Sets up JDK 17 with Maven caching, and retries Maven Central throttling for longer'
 
 runs:
   using: 'composite'
@@ -10,3 +10,9 @@ runs:
         distribution: 'temurin'
         java-version: '17'
         cache: 'maven'
+
+    # Retry Maven Central 429s for ~3.5 min instead of the default ~30 s (Maven 3.9 property names).
+    - name: Configure Maven retries
+      shell: bash
+      run: |
+        echo "MAVEN_ARGS=${MAVEN_ARGS:-} -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000" >> "$GITHUB_ENV"
