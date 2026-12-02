@@ -292,6 +292,9 @@ public final class KafkaRecordTimestampWatermarkStrategy implements WatermarkStr
     /** Whether this output was marked idle before receiving any records. */
     private boolean markedIdle;
 
+    /** Whether the brokers have confirmed that the topics use LogAppendTime, ending warm-up. */
+    private boolean logAppendTimeConfirmed;
+
     /**
      * Number of records observed, including the first record that cannot produce a lateness sample.
      */
@@ -368,12 +371,32 @@ public final class KafkaRecordTimestampWatermarkStrategy implements WatermarkStr
     }
 
     private void emitIfReady(WatermarkOutput output) {
-      if (recordCount < config.minRecords() || maxTimestamp == Long.MIN_VALUE) {
-        // Avoid emitting during warm-up, so limited early samples won't distort the estimate.
+      if (maxTimestamp == Long.MIN_VALUE || isWarmingUp()) {
         return;
       }
 
       emitIfHigher(output, maxTimestamp - calculateOutOfOrdernessMillis() - 1);
+    }
+
+    /**
+     * Whether the split still waits for {@code minRecords} rows before it emits, so that a few
+     * early samples won't distort the estimate. It stops waiting once the brokers confirm that the
+     * topics use LogAppendTime: the broker timestamps records as it appends them, so their lateness
+     * stays close to zero anyway. Only idle advancement asks the brokers; without it, the split
+     * always waits.
+     */
+    private boolean isWarmingUp() {
+      if (recordCount >= config.minRecords() || logAppendTimeConfirmed) {
+        return false;
+      }
+
+      // Asks the brokers at most once per broker-check TTL for all of the subtask's splits, and
+      // this split only until they confirm.
+      logAppendTimeConfirmed =
+          config.idleAdvanceTimeoutMillis() > 0
+              && idleAdvanceReadinessChecker.isReady(clock.currentTimeMillis());
+
+      return !logAppendTimeConfirmed;
     }
 
     private void emitIdleWatermarkIfReady(WatermarkOutput output) {

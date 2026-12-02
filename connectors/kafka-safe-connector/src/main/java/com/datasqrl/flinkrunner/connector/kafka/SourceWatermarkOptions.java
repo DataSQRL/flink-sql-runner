@@ -42,7 +42,10 @@ public class SourceWatermarkOptions {
           .intType()
           .defaultValue(MIN_RECORDS_DEFAULT)
           .withDescription(
-              "Minimum number of records to observe before emitting source watermarks.");
+              """
+                  Minimum number of records to observe before emitting source watermarks. Ignored \
+                  with idle watermark advancement once the brokers confirm that the topics use \
+                  LogAppendTime.""");
 
   public static final ConfigOption<Duration> SCAN_SOURCE_WATERMARK_MIN_OUT_OF_ORDERNESS =
       ConfigOptions.key("scan.source-watermark.min-out-of-orderness")

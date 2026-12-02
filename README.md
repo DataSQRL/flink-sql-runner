@@ -303,21 +303,22 @@ CREATE TABLE events (
 ```
 
 The generator waits until it has observed `scan.source-watermark.min-records` records, then subtracts an adaptive out-of-orderness delay from the greatest Kafka record timestamp seen.
+With [idle advancement](#idle-watermark-advancement) enabled, it skips that wait once the brokers confirm that the topic uses `LogAppendTime`.
 The delay is the configured quantile of recent record lateness samples, constrained by the configured minimum and maximum.
 This absorbs typical out-of-order records without allowing a rare late record to indefinitely delay event-time progress.
 Watermarks are monotonic and use the Kafka record timestamp, not an event-time field in the payload.
 
-| Option                                            | Default       | Description                                                                                                                               |
-|---------------------------------------------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------|
-| `scan.source-watermark.min-records`               | `250`         | Records to observe before emitting adaptive source watermarks. Must be greater than zero.                                                 |
-| `scan.source-watermark.min-out-of-orderness`      | `50 ms`       | Lower bound for the adaptive out-of-orderness delay.                                                                                      |
-| `scan.source-watermark.max-out-of-orderness`      | `3 d`         | Upper bound for the adaptive out-of-orderness delay. Must be at least the minimum.                                                        |
-| `scan.source-watermark.out-of-orderness-quantile` | `0.95`        | Quantile of observed record lateness used as the delay. Must be greater than zero and no greater than one.                                |
-| `scan.watermark.emit.strategy`                    | Flink default | Flink source-watermark emission strategy: `on-event` emits as records arrive; `on-periodic` emits on Flink's periodic watermark interval. |
-| `scan.watermark.idle-timeout`                     | Flink default | How long a source split must be idle before Flink marks it idle. Applies only when idle advancement is disabled.                          |
-| `scan.watermark.alignment.group`                  | none          | Flink watermark alignment group. Requires `scan.watermark.alignment.max-drift`.                                                           |
-| `scan.watermark.alignment.max-drift`              | none          | How far the source's watermark may run ahead of the slowest source in its alignment group. Requires a group.                              |
-| `scan.watermark.alignment.update-interval`        | `1 s`         | How often Flink updates the alignment group's watermark.                                                                                  |
+| Option                                            | Default       | Description                                                                                                                                                        |
+|---------------------------------------------------|---------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `scan.source-watermark.min-records`               | `250`         | Records to observe before emitting adaptive source watermarks. With idle advancement, ignored once the brokers confirm `LogAppendTime`. Must be greater than zero. |
+| `scan.source-watermark.min-out-of-orderness`      | `50 ms`       | Lower bound for the adaptive out-of-orderness delay.                                                                                                               |
+| `scan.source-watermark.max-out-of-orderness`      | `3 d`         | Upper bound for the adaptive out-of-orderness delay. Must be at least the minimum.                                                                                 |
+| `scan.source-watermark.out-of-orderness-quantile` | `0.95`        | Quantile of observed record lateness used as the delay. Must be greater than zero and no greater than one.                                                         |
+| `scan.watermark.emit.strategy`                    | Flink default | Flink source-watermark emission strategy: `on-event` emits as records arrive; `on-periodic` emits on Flink's periodic watermark interval.                          |
+| `scan.watermark.idle-timeout`                     | Flink default | How long a source split must be idle before Flink marks it idle. Applies only when idle advancement is disabled.                                                   |
+| `scan.watermark.alignment.group`                  | none          | Flink watermark alignment group. Requires `scan.watermark.alignment.max-drift`.                                                                                    |
+| `scan.watermark.alignment.max-drift`              | none          | How far the source's watermark may run ahead of the slowest source in its alignment group. Requires a group.                                                       |
+| `scan.watermark.alignment.update-interval`        | `1 s`         | How often Flink updates the alignment group's watermark.                                                                                                           |
 
 Flink's planner applies the `scan.watermark.*` options only to the watermarks it generates itself, so the connector applies them to its source watermarks the same way: with alignment, Flink pauses the partitions whose watermark is more than the maximum drift ahead of the slowest source in the group.
 
@@ -350,6 +351,11 @@ Such a partition has been read to the end when its split started at the end of i
 On a fresh start from the earliest or the committed offsets, the connector first looks up where each split starts.
 A partition's first row moves its watermark to just below that row at once, without waiting for `scan.source-watermark.min-records` records.
 Downstream operators then see the source subtask as active, and hold their watermark below the row, before any watermark that would pass it.
+Once the brokers have confirmed that the topic uses `LogAppendTime`, the partition does not wait for those records at all, and every row moves its watermark.
+The broker timestamps records as it appends them, so their samples would hardly move the out-of-orderness delay from its minimum.
+Waiting for them would only hold the partition's watermark at its first row until it has delivered that many, which on a sparse partition can take many minutes after every start or restore.
+With watermark alignment, that would also pause every source of the group that is ahead of it.
+Without idle advancement the connector does not ask the brokers, so `scan.source-watermark.min-records` always applies.
 A source subtask is reported idle only while none of its partitions has produced a row and each has been read to the end of its log, as far as the latest successful log-end fetch shows.
 It is reported idle once that has lasted for the idle-advance timeout.
 It is reported active again when a partition produces its first row, or before that when a new partition is assigned.

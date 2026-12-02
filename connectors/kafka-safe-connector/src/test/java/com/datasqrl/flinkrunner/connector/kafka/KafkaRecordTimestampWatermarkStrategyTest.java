@@ -208,6 +208,66 @@ class KafkaRecordTimestampWatermarkStrategyTest {
   }
 
   @Test
+  void testConfirmedLogAppendTimeSkipsWarmup() {
+    // A partition that gets rows more often than the idle-advance timeout is never idle, so only
+    // its rows can move its watermark. Waiting for min-records of them would hold it at its first
+    // row's watermark meanwhile, and with watermark alignment pause every source of the group that
+    // is ahead of it.
+    var source = new Source(IDLE_ADVANCE_CONFIG, ONE_HOUR_MILLIS);
+    var split = source.newSplit();
+
+    var expected = new ArrayList<Long>();
+    for (int i = 0; i < 5; i++) {
+      expected.add(recordWatermark(source.wallClockMillis()));
+      split.appendAndRead();
+      split.check();
+      source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS / 2);
+    }
+
+    assertThat(split.watermarks()).containsExactlyElementsOf(expected);
+    // The split asks the brokers for its first row, and not again once they have confirmed.
+    assertThat(source.broker.checks).isOne();
+  }
+
+  @Test
+  void testWarmupHoldsUntilBrokersConfirmLogAppendTime() {
+    var source = new Source(IDLE_ADVANCE_CONFIG, ONE_HOUR_MILLIS);
+    var split = source.newSplit();
+    source.broker.logAppendTime = false;
+
+    for (int i = 0; i < 3; i++) {
+      split.appendAndRead();
+      split.check();
+      source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS / 2);
+    }
+
+    assertThat(split.watermarks()).isEmpty();
+
+    source.broker.logAppendTime = true;
+    var timestamp = source.wallClockMillis();
+    split.appendAndRead();
+    split.check();
+
+    assertThat(split.watermarks()).containsExactly(recordWatermark(timestamp));
+  }
+
+  @Test
+  void testWarmupHoldsWithoutIdleAdvance() {
+    // Only idle advancement asks the brokers, so without it LogAppendTime is never confirmed.
+    var source = new Source(idleAdvanceConfig(MIN_RECORDS_DEFAULT, 1L, 0L), ONE_HOUR_MILLIS);
+    var split = source.newSplit();
+
+    for (int i = 0; i < 5; i++) {
+      split.appendAndRead();
+      split.check();
+      source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS / 2);
+    }
+
+    assertThat(split.watermarks()).isEmpty();
+    assertThat(source.broker.checks).isZero();
+  }
+
+  @Test
   void testIdleAdvanceMarksNeverSeenOutputIdleAndReactivatesOnFirstRecord() {
     final Source source =
         new Source(new SourceWatermarkConfig(250, 50, 1000, 0.95D, 1000, 10_000, 1000, 5000), 0L);
@@ -243,21 +303,27 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     final Split split = source.newSplit();
     split.append(10);
 
-    // While catching up, records arrive faster than the idle-advance timeout.
+    // While catching up, records arrive faster than the idle-advance timeout, and only they move
+    // the watermark.
+    var recordWatermarks = new ArrayList<Long>();
     for (int i = 0; i < 10; i++) {
       split.read(i * 1_000L);
       source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS / 2);
       split.check();
+      recordWatermarks.add(recordWatermark(i * 1_000L));
     }
 
-    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L));
+    assertThat(split.watermarks()).containsExactlyElementsOf(recordWatermarks);
 
     // Caught up: the split is idle from the check that saw its last record.
     source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS);
     split.check();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), source.caughtUpWatermark());
+        .startsWith(recordWatermarks.toArray(Long[]::new))
+        .hasSize(recordWatermarks.size() + 1)
+        .last()
+        .isEqualTo(source.caughtUpWatermark());
 
     // It goes on tracking the wall clock instead of trailing it by the backlog's age.
     source.advanceMillis(Duration.ofMinutes(15).toMillis());
@@ -400,7 +466,7 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L), firstIdleWatermark);
 
     // Two records arrive; the split reads one a few seconds later and is then idle with the other
-    // still unread.
+    // still unread. Only the row it read moves the watermark, to below the unread one.
     source.advanceMillis(3_000L);
     final long appendedMillis = source.wallClockMillis();
     split.append(2);
@@ -408,13 +474,16 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.read(appendedMillis);
     split.idleForTimeout();
 
-    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L), firstIdleWatermark);
+    final long readRowWatermark = recordWatermark(appendedMillis);
+    assertThat(split.watermarks())
+        .containsExactly(firstRowWatermark(0L), firstIdleWatermark, readRowWatermark);
 
     // The next fetch shows the record still unread.
     source.advanceMillis(brokerCheckTtlMillis);
     split.check();
 
-    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L), firstIdleWatermark);
+    assertThat(split.watermarks())
+        .containsExactly(firstRowWatermark(0L), firstIdleWatermark, readRowWatermark);
 
     split.read(appendedMillis);
     split.check();
@@ -422,7 +491,11 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.check();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), firstIdleWatermark, source.caughtUpWatermark());
+        .containsExactly(
+            firstRowWatermark(0L),
+            firstIdleWatermark,
+            readRowWatermark,
+            source.caughtUpWatermark());
   }
 
   @Test
@@ -495,7 +568,7 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.idleForTimeout();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), source.caughtUpWatermark());
+        .containsExactly(firstRowWatermark(0L), recordWatermark(300L), source.caughtUpWatermark());
   }
 
   @Test
@@ -512,13 +585,17 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.read(100L);
     split.idleForTimeout();
 
-    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L));
+    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L), recordWatermark(100L));
 
     split.read(200L);
     split.idleForTimeout();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), source.caughtUpWatermark());
+        .containsExactly(
+            firstRowWatermark(0L),
+            recordWatermark(100L),
+            recordWatermark(200L),
+            source.caughtUpWatermark());
   }
 
   @Test
@@ -535,18 +612,24 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.read(0L);
     split.read(100L);
     split.beginTransaction();
+    final long appendedMillis = source.wallClockMillis();
     split.append(1);
     split.idleForTimeout();
 
-    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L));
+    assertThat(split.watermarks()).containsExactly(firstRowWatermark(0L), recordWatermark(100L));
 
-    // Once it commits, a read_committed consumer can read its record.
+    // Once it commits, a read_committed consumer can read its record, which the broker timestamped
+    // as it appended it.
     split.commitTransaction();
-    split.read(source.wallClockMillis());
+    split.read(appendedMillis);
     split.idleForTimeout();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), source.caughtUpWatermark());
+        .containsExactly(
+            firstRowWatermark(0L),
+            recordWatermark(100L),
+            recordWatermark(appendedMillis),
+            source.caughtUpWatermark());
   }
 
   @Test
@@ -566,7 +649,7 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.idleForTimeout();
 
     assertThat(split.watermarks())
-        .containsExactly(firstRowWatermark(0L), source.caughtUpWatermark());
+        .containsExactly(firstRowWatermark(0L), recordWatermark(100L), source.caughtUpWatermark());
   }
 
   @Test
@@ -977,7 +1060,7 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     reader.tick(10);
 
     assertThat(reader.downstream)
-        .containsExactly("record@0", "record@1", "record@2", "watermark@" + firstRowWatermark(0L));
+        .containsExactly("record@0", "record@1", "record@2", "watermark@" + recordWatermark(2L));
   }
 
   @Test
@@ -1148,6 +1231,11 @@ class KafkaRecordTimestampWatermarkStrategyTest {
   /** What a split emits on its first row, before it has samples to estimate disorder from. */
   private static long firstRowWatermark(long timestamp) {
     return timestamp - MIN_OUT_OF_ORDERNESS_MILLIS_DEFAULT - 1;
+  }
+
+  /** What in-order rows up to {@code maxTimestamp} give a split that is past its warm-up. */
+  private static long recordWatermark(long maxTimestamp) {
+    return maxTimestamp - MIN_OUT_OF_ORDERNESS_MILLIS_DEFAULT - 1;
   }
 
   /** A generator without idle advancement. */
