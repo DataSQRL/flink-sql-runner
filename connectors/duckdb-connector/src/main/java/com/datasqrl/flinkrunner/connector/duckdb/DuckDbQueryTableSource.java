@@ -15,6 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.duckdb;
 
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -90,12 +91,16 @@ final class DuckDbQueryTableSource implements LookupTableSource, SupportsReading
 
   @Override
   public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
-    // The planner hands over the key as one composite group or as one group per field.
+    // Each entry is the index path of one key field. A path longer than one is a nested field.
     var keys = new LinkedHashSet<Integer>();
-    for (int[] group : context.getKeys()) {
-      for (int index : group) {
-        keys.add(index);
+    for (int[] path : context.getKeys()) {
+      if (path.length != 1) {
+        throw new ValidationException(
+            "A lookup join on a duckdb-query table can only use top-level columns as keys, but"
+                + " got the key path "
+                + Arrays.toString(path));
       }
+      keys.add(path[0]);
     }
     int[] keyIndexes = keys.stream().mapToInt(Integer::intValue).toArray();
 
