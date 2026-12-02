@@ -113,7 +113,7 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
   }
 
   @VisibleForTesting
-  void open() throws SQLException {
+  void open() throws SQLException, InterruptedException {
     keyGetters = new RowData.FieldGetter[keyIndexes.length];
     for (int position = 0; position < keyIndexes.length; position++) {
       keyGetters[position] =
