@@ -16,6 +16,7 @@
 package com.datasqrl.flinkrunner.connector.duckdb;
 
 import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.DatabaseClosedException;
+import com.datasqrl.flinkrunner.connector.extension.ConnectorExtensions;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -122,7 +123,10 @@ final class DuckDbDatabase implements AutoCloseable {
 
   static DuckDbDatabase open(DuckDbConfig config) throws SQLException {
     return open(
-        config, System.getenv(EXTENSION_DIRECTORY_ENV), DuckDbQueryExtensions.get().orElse(null));
+        config,
+        System.getenv(EXTENSION_DIRECTORY_ENV),
+        ConnectorExtensions.find(DuckDbQueryExtension.class, DuckDbQueryExtension.API_VERSION)
+            .orElse(null));
   }
 
   @VisibleForTesting

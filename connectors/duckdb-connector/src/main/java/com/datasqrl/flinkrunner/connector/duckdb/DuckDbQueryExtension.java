@@ -15,6 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.duckdb;
 
+import com.datasqrl.flinkrunner.connector.extension.ConnectorExtension;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -25,22 +26,17 @@ import org.apache.flink.configuration.ReadableConfig;
  * Adds behavior to the DuckDB databases of the {@code duckdb-query} connector, such as timeouts,
  * retries or profiling. The connector works without one.
  *
- * <p>The connector finds an implementation with {@link java.util.ServiceLoader}, so its jar has to
- * be in Flink's {@code lib/} directory or a subdirectory of it. At most one may be present.
+ * <p>The connector finds an implementation the way {@link ConnectorExtension} describes: with
+ * {@link java.util.ServiceLoader}, in a jar in Flink's {@code lib/} directory or a subdirectory of
+ * it. At most one may be present.
  */
-public interface DuckDbQueryExtension {
+public interface DuckDbQueryExtension extends ConnectorExtension {
 
   /**
    * Raised on every incompatible change to this interface, its nested interfaces or the enterprise
-   * options that {@link DuckDbQueryTableFactory} declares.
+   * options that {@link DuckDbQueryTableFactory} declares. {@link #apiVersion()} returns it.
    */
   int API_VERSION = 1;
-
-  /**
-   * Implement as {@code return API_VERSION;}. The compiler inlines the constant, so this reports
-   * the version the extension was built against, and the connector rejects any other.
-   */
-  int apiVersion();
 
   /**
    * Called once per database, after its settings and before init SQL, so that a secret the

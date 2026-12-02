@@ -92,6 +92,8 @@ Managed memory takes another 40% of Flink's memory by default, and Flink rejects
 
 A jar in Flink's `lib/` directory can add behavior to the connector's databases, such as timeouts and retries, by implementing [`DuckDbQueryExtension`](src/main/java/com/datasqrl/flinkrunner/connector/duckdb/DuckDbQueryExtension.java) and listing the class in `META-INF/services/com.datasqrl.flinkrunner.connector.duckdb.DuckDbQueryExtension`. At most one extension may be present.
 
+The lookup of the extension and its version check are in [`connector-extension-api`](../connector-extension-api), which other connectors can use for a hook of their own. A hook interface extends `ConnectorExtension` and has its own `API_VERSION` and its own `META-INF/services` file, so one jar can extend several connectors.
+
 ## Things to know
 
 - The connector runs whatever SQL the key holds, with the TaskManager's file system and AWS permissions. Feed it trusted queries only.

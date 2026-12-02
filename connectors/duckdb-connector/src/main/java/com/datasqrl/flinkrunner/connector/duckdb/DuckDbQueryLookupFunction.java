@@ -19,6 +19,7 @@ import com.datasqrl.flinkrunner.connector.duckdb.DuckDbDatabase.StatementTask;
 import com.datasqrl.flinkrunner.connector.duckdb.DuckDbValueConverter.ColumnReader;
 import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.DatabaseClosedException;
 import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.QueryRejectedException;
+import com.datasqrl.flinkrunner.connector.extension.ConnectorExtensions;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -29,10 +30,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -130,13 +131,10 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
     }
     queryOptions = Configuration.fromMap(queryEnterpriseOptions);
     lease = DuckDbDatabases.acquire(config);
-    var enterpriseOptions = new TreeSet<>(config.enterpriseOptions().keySet());
-    enterpriseOptions.addAll(queryEnterpriseOptions.keySet());
-    if (!enterpriseOptions.isEmpty() && !lease.database().hasExtension()) {
-      LOG.warn(
-          "The enterprise options {} need the DataSQRL Enterprise extension, which is not on the"
-              + " class path. They have no effect.",
-          String.join(", ", enterpriseOptions));
+    if (!lease.database().hasExtension()) {
+      var enterpriseOptions = new HashSet<>(config.enterpriseOptions().keySet());
+      enterpriseOptions.addAll(queryEnterpriseOptions.keySet());
+      ConnectorExtensions.warnIgnoredOptions(LOG, enterpriseOptions);
     }
   }
 

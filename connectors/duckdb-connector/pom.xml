@@ -45,6 +45,12 @@
     </dependency>
 
     <!-- Compile -->
+    <dependency>
+      <groupId>com.datasqrl.flinkrunner</groupId>
+      <artifactId>connector-extension-api</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
     <!-- Its JNI symbols are bound to the org.duckdb package, so it cannot be relocated. -->
     <dependency>
       <groupId>org.duckdb</groupId>
