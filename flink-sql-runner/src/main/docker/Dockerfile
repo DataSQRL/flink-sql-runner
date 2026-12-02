@@ -48,6 +48,41 @@ RUN set -eu; \
     && rm -f /tmp/async-profiler.tar.gz \
     && rm -rf /var/lib/apt/lists/*
 
+# DuckDB extensions of the duckdb-query connector, so they load without network access. sqrl's cmd
+# image uses the same variable and directory. DuckDB looks for them in
+# <directory>/<DuckDB version>/<platform>. This step comes before the jars are copied, so that a
+# build with a changed jar reuses the downloaded layer.
+# The JDBC driver's version is DuckDB's version plus a fourth number for the driver itself.
+ARG DUCKDB_JDBC_VERSION=${duckdb.version}
+ENV DUCKDB_EXTENSIONS_DIR=/opt/duckdb_extensions
+# The image gets the extensions that this file lists for its DuckDB version and platform. DuckDB
+# can publish a new build of an extension under the same URL, so a download has to match its
+# checksum. The file stays in the image as the list of what the image ships.
+COPY duckdb-extensions.sha256 ${DUCKDB_EXTENSIONS_DIR}/duckdb-extensions.sha256
+RUN set -eu; \
+    cd "${DUCKDB_EXTENSIONS_DIR}"; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) platform="linux_amd64" ;; \
+      arm64|aarch64) platform="linux_arm64" ;; \
+      *) echo "Unsupported architecture: ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
+    esac; \
+    platform_dir="v$(echo "${DUCKDB_JDBC_VERSION}" | cut -d. -f1-3)/${platform}"; \
+    if ! grep "  ${platform_dir}/" duckdb-extensions.sha256 > /tmp/extensions.sha256; then \
+      echo "duckdb-extensions.sha256 lists no extension in ${platform_dir}. Update it with scripts/update-duckdb-extension-checksums.sh." >&2; \
+      exit 1; \
+    fi; \
+    mkdir -p "${platform_dir}"; \
+    while read -r sha256 extension_file; do \
+      curl -fsSL "https://extensions.duckdb.org/${extension_file}" -o "${extension_file}"; \
+    done < /tmp/extensions.sha256; \
+    if ! sha256sum -c /tmp/extensions.sha256; then \
+      echo "If DuckDB published a new build of the extension, update duckdb-extensions.sha256 with scripts/update-duckdb-extension-checksums.sh." >&2; \
+      exit 1; \
+    fi; \
+    gunzip "${platform_dir}"/*.gz; \
+    rm /tmp/extensions.sha256; \
+    chown -R flink:flink .
+
 COPY flink-s3-fs-hadoop-*.jar /opt/flink/lib
 COPY hadoop-common-*.jar /opt/flink/lib
 COPY hadoop-hdfs-client-*.jar /opt/flink/lib

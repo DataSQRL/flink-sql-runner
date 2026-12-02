@@ -402,6 +402,10 @@ The `sink.on-conflict.action` values map to the following PostgreSQL `ON CONFLIC
 - `ignore`: The existing row is kept, and the conflicting insert is silently skipped (`ON CONFLICT (...) DO NOTHING`).
 
 
+### DuckDB Query Lookup Connector
+
+The [`duckdb-query` connector](connectors/duckdb-connector) is a lookup table that runs the lookup key as a query in an embedded DuckDB on the TaskManager. It returns the result rows, or writes them to a Parquet file, and reports each query's statistics and errors in an extra row. The runner image pre-installs the `iceberg`, `avro`, `httpfs` and `aws` DuckDB extensions, so they load without network access.
+
 ### JSONB Type
 
 This project adds a [binary JSON type](types/json-type) and associated functions for more efficient JSON handling that does not serialize from and to string repeatedly.
