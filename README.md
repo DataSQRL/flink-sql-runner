@@ -303,6 +303,7 @@ CREATE TABLE events (
 ```
 
 The generator waits until it has observed `scan.source-watermark.min-records` records, then subtracts an adaptive out-of-orderness delay from the greatest Kafka record timestamp seen.
+With [idle advancement](#idle-watermark-advancement) enabled, it skips that wait once the brokers confirm that the topic uses `LogAppendTime`.
 The delay is the configured quantile of recent record lateness samples, constrained by the configured minimum and maximum.
 This absorbs typical out-of-order records without allowing a rare late record to indefinitely delay event-time progress.
 Watermarks are monotonic and use the Kafka record timestamp, not an event-time field in the payload.
@@ -350,6 +351,11 @@ Such a partition has been read to the end when its split started at the end of i
 On a fresh start from the earliest or the committed offsets, the connector first looks up where each split starts.
 A partition's first row moves its watermark to just below that row at once, without waiting for `scan.source-watermark.min-records` records.
 Downstream operators then see the source subtask as active, and hold their watermark below the row, before any watermark that would pass it.
+Once the brokers have confirmed that the topic uses `LogAppendTime`, the partition does not wait for those records at all, and every row moves its watermark.
+The broker timestamps records as it appends them, so their samples would hardly move the out-of-orderness delay from its minimum.
+Waiting for them would only hold the partition's watermark at its first row until it has delivered that many, which on a sparse partition can take many minutes after every start or restore.
+With watermark alignment, that would also pause every source of the group that is ahead of it.
+Without idle advancement the connector does not ask the brokers, so `scan.source-watermark.min-records` always applies.
 A source subtask is reported idle only while none of its partitions has produced a row and each has been read to the end of its log, as far as the latest successful log-end fetch shows.
 It is reported idle once that has lasted for the idle-advance timeout.
 It is reported active again when a partition produces its first row, or before that when a new partition is assigned.
