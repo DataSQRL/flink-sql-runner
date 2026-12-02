@@ -156,6 +156,31 @@ class DuckDbValueConverterTest {
   }
 
   @Test
+  void givenNullInsideANestedNotNullType_whenRead_thenConversionFails() throws Exception {
+    var notNullId = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.BIGINT().notNull()));
+
+    assertThatThrownBy(() -> read("{'id': NULL::BIGINT}", notNullId))
+        .hasMessageContaining("DuckDB returned NULL for field 'id' of Flink type ROW<`id` BIGINT");
+    // A struct without the field has no value for it either.
+    assertThatThrownBy(() -> read("{'other': 1}", notNullId))
+        .hasMessageContaining("DuckDB returned NULL for field 'id'");
+    assertThatThrownBy(() -> read("[1, NULL]", DataTypes.ARRAY(DataTypes.BIGINT().notNull())))
+        .hasMessageContaining("DuckDB returned NULL for an element of Flink type ARRAY<BIGINT");
+    assertThatThrownBy(
+            () ->
+                read(
+                    "MAP {'a': NULL::INTEGER}",
+                    DataTypes.MAP(DataTypes.STRING(), DataTypes.INT().notNull())))
+        .hasMessageContaining("DuckDB returned NULL for a value of Flink type MAP<");
+    assertThatThrownBy(() -> read("[{'id': 1}, {'id': NULL}]", DataTypes.ARRAY(notNullId)))
+        .hasMessageContaining("DuckDB returned NULL for field 'id'");
+
+    // The declared values, and a NULL in place of the whole nested value, are read as before.
+    assertThat(((RowData) read("{'id': 7}", notNullId)).getLong(0)).isEqualTo(7L);
+    assertThat(read("NULL::STRUCT(id BIGINT)", notNullId)).isNull();
+  }
+
+  @Test
   void givenFlinkTypes_whenCheckedForSupport_thenOnlyReadableTypesAreSupported() {
     assertThat(
             DuckDbValueConverter.isSupported(

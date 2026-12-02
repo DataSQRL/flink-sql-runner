@@ -52,7 +52,8 @@ import org.duckdb.DuckDBStruct;
  * <p>The conversion follows the Java value DuckDB returns, so a column may have a different but
  * compatible DuckDB type: an INTEGER into BIGINT, a DECIMAL into DOUBLE, any value into STRING.
  * Integer narrowing fails instead of overflowing. DuckDB {@code TIMESTAMP} values without a time
- * zone are read as UTC when the Flink column is {@code TIMESTAMP_LTZ}.
+ * zone are read as UTC when the Flink column is {@code TIMESTAMP_LTZ}. A NULL inside an ARRAY, MAP
+ * or ROW fails where the Flink type says NOT NULL.
  */
 final class DuckDbValueConverter {
 
@@ -267,7 +268,7 @@ final class DuckDbValueConverter {
     var elements = (Object[]) array.getArray();
     var converted = new Object[elements.length];
     for (int i = 0; i < elements.length; i++) {
-      converted[i] = convert(elements[i], type.getElementType());
+      converted[i] = convertNested(elements[i], type.getElementType(), "an element", type);
     }
     return new GenericArrayData(converted);
   }
@@ -279,8 +280,8 @@ final class DuckDbValueConverter {
     var converted = new LinkedHashMap<Object, Object>(map.size() * 2);
     for (var entry : map.entrySet()) {
       converted.put(
-          convert(entry.getKey(), type.getKeyType()),
-          convert(entry.getValue(), type.getValueType()));
+          convertNested(entry.getKey(), type.getKeyType(), "a key", type),
+          convertNested(entry.getValue(), type.getValueType(), "a value", type));
     }
     return new GenericMapData(converted);
   }
@@ -297,10 +298,28 @@ final class DuckDbValueConverter {
         (name, fieldValue) -> byName.putIfAbsent(name.toLowerCase(Locale.ROOT), fieldValue));
     var row = new GenericRowData(type.getFieldCount());
     for (int i = 0; i < type.getFieldCount(); i++) {
-      var fieldValue = byName.get(type.getFieldNames().get(i).toLowerCase(Locale.ROOT));
-      row.setField(i, convert(fieldValue, type.getTypeAt(i)));
+      var name = type.getFieldNames().get(i);
+      var fieldValue = byName.get(name.toLowerCase(Locale.ROOT));
+      row.setField(i, convertNested(fieldValue, type.getTypeAt(i), "field '" + name + "'", type));
     }
     return row;
+  }
+
+  /**
+   * Converts a value inside an ARRAY, MAP or ROW. Flink trusts NOT NULL there: after an UNNEST, a
+   * NULL element of an {@code ARRAY<BIGINT NOT NULL>} is read as -1 and {@code IS NULL} is false.
+   */
+  private static Object convertNested(
+      Object value, LogicalType type, String position, LogicalType parent) throws SQLException {
+    if (value == null && !type.isNullable()) {
+      throw new IllegalArgumentException(
+          "DuckDB returned NULL for "
+              + position
+              + " of Flink type "
+              + parent.asSummaryString()
+              + ", which is NOT NULL there");
+    }
+    return convert(value, type);
   }
 
   private static IllegalArgumentException unsupported(Object value, LogicalType type) {

@@ -37,6 +37,8 @@ import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DuckDbQueryLookupFunctionTest {
 
@@ -158,11 +160,13 @@ class DuckDbQueryLookupFunctionTest {
     assertThat(execution(rows.get(0)).getLong(0)).isZero();
   }
 
-  @Test
-  void givenQueryWithOrderBy_whenLookedUp_thenOrderIsKept() throws Exception {
+  // With and without the LIMIT of query.max-rows.
+  @ParameterizedTest
+  @ValueSource(longs = {100_000, 0})
+  void givenQueryWithOrderBy_whenLookedUp_thenOrderIsKept(long maxRows) throws Exception {
     var rows =
         lookup(
-            function(),
+            function(maxRows),
             key("SELECT i::VARCHAR AS record_id FROM range(100000) t(i) ORDER BY i DESC"));
 
     assertThat(rows).hasSize(100000 + 1);
@@ -176,18 +180,18 @@ class DuckDbQueryLookupFunctionTest {
     var expected =
         """
         WITH __lookup_result AS MATERIALIZED (
-        SELECT *, row_number() OVER () AS __lookup_row FROM (
         SELECT * FROM (
         SELECT 1
         ) LIMIT 11
         )
-        )
-        SELECT * EXCLUDE (__lookup_row) FROM __lookup_result ORDER BY __lookup_row""";
+        SELECT * EXCLUDE (__lookup_row) FROM (
+        SELECT *, row_number() OVER () AS __lookup_row FROM __lookup_result
+        ) ORDER BY __lookup_row""";
     assertThat(DuckDbQueryLookupFunction.materialized("SELECT 1", 10)).isEqualTo(expected);
     assertThat(DuckDbQueryLookupFunction.materialized("  SELECT 1 ;\n", 10)).isEqualTo(expected);
     assertThat(DuckDbQueryLookupFunction.materialized("SELECT 1", 0))
         .doesNotContain("LIMIT")
-        .contains("FROM (\nSELECT 1\n)");
+        .contains("MATERIALIZED (\nSELECT 1\n)");
     assertThat(DuckDbQueryLookupFunction.materialized("PRAGMA version", 10))
         .isEqualTo("PRAGMA version");
   }

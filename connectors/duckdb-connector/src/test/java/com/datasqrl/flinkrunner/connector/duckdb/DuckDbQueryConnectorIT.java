@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.PlanReference;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
@@ -43,9 +44,7 @@ class DuckDbQueryConnectorIT {
 
   @BeforeEach
   void setUp() {
-    tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
-    tEnv.getConfig().set("parallelism.default", "1");
-    tEnv.getConfig().set("table.exec.async-lookup.timeout", "1 min");
+    tEnv = newEnvironment();
   }
 
   @Test
@@ -145,6 +144,41 @@ class DuckDbQueryConnectorIT {
     // The failed query does not fail the job. Each query has its execution row, with no id.
     assertThat(rows)
         .containsExactlyInAnyOrder(Row.of(7L), Row.of((Object) null), Row.of((Object) null));
+  }
+
+  @Test
+  void givenCompiledPlan_whenRunInANewEnvironment_thenExecutionRowsAreReturned() throws Exception {
+    tEnv.executeSql(
+        "CREATE TABLE duck (query STRING, id BIGINT, %s) WITH ('connector' = 'duckdb-query')"
+            .formatted(EXECUTION));
+    tEnv.executeSql(
+        "CREATE VIEW requests AS SELECT q, PROCTIME() AS pt FROM (VALUES ('SELECT 7 AS id'),"
+            + " ('SELECT nope')) AS t(q)");
+    tEnv.executeSql(
+        "CREATE TABLE results (q STRING, id BIGINT, num_records BIGINT, error_msg STRING) WITH"
+            + " ('connector' = 'collecting')");
+    var plan =
+        tEnv.compilePlanSql(
+                """
+                INSERT INTO results
+                SELECT q.q, r.id, r.query_execution.numRecords, r.query_execution.errorMsg
+                FROM requests q
+                JOIN duck FOR SYSTEM_TIME AS OF q.pt AS r ON r.query = q.q""")
+            .asJsonString();
+    CollectingSinkFactory.ROWS.clear();
+
+    // The runner executes a plan file in an environment without the tables: Flink creates the
+    // source from the plan and has to apply the metadata column to it again.
+    newEnvironment().executePlan(PlanReference.fromJsonString(plan)).await();
+
+    assertThat(CollectingSinkFactory.ROWS)
+        .hasSize(3)
+        .contains(
+            Row.of("SELECT 7 AS id", 7L, null, null), Row.of("SELECT 7 AS id", null, 1L, null));
+    assertThat(CollectingSinkFactory.ROWS)
+        .filteredOn(row -> "SELECT nope".equals(row.getField(0)))
+        .singleElement()
+        .satisfies(row -> assertThat((String) row.getField(3)).startsWith("Binder Error"));
   }
 
   @Test
@@ -298,6 +332,13 @@ class DuckDbQueryConnectorIT {
                         + " r.id = q.k"))
         .rootCause()
         .hasMessageContaining("equality condition on column 'query'");
+  }
+
+  private static TableEnvironment newEnvironment() {
+    var environment = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    environment.getConfig().set("parallelism.default", "1");
+    environment.getConfig().set("table.exec.async-lookup.timeout", "1 min");
+    return environment;
   }
 
   private static String joinOnQuery() {

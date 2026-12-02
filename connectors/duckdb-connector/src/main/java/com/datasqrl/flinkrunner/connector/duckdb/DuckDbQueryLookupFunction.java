@@ -228,15 +228,21 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
   }
 
   /**
-   * Wraps a query in a materialized CTE, so that DuckDB runs all of it inside executeQuery, the
-   * only place where Statement.cancel() stops it. A streamed result runs the rest of the query
-   * while the result set is read, so query.timeout and the memory watchdog could not stop a query
-   * once it had returned its first rows. The materialized result is also kept by DuckDB's buffer
-   * manager, so it counts against memory_limit and can spill to temp_directory.
+   * Wraps a query in a materialized CTE and sorts the CTE's rows by their position, so that DuckDB
+   * runs all of it inside executeQuery, the only place where Statement.cancel() stops it. A
+   * streamed result runs the rest of the query while the result set is read, so query.timeout and
+   * the memory watchdog could not stop a query once it had returned its first rows. The
+   * materialized result is also kept by DuckDB's buffer manager, so it counts against memory_limit
+   * and can spill to temp_directory.
    *
-   * <p>The LIMIT lets query.max-rows stop the query at one row too many. The row number keeps the
-   * query's ORDER BY, which the scan of the CTE loses under preserve_insertion_order = false. A
-   * statement that cannot be a CTE body runs unchanged.
+   * <p>The sort is what makes DuckDB finish the CTE before executeQuery returns: DuckDB 2.0 streams
+   * a materialized CTE to a query that only scans it. The CTE keeps the query's ORDER BY, also
+   * under preserve_insertion_order = false, and the row number hands that order to the sort. The
+   * rows are numbered on the scan of the CTE and not inside it, because the pipeline that feeds
+   * row_number() OVER () runs on one thread, and inside the CTE that is the query's own scan.
+   *
+   * <p>The LIMIT lets query.max-rows stop the query at one row too many. A statement that cannot be
+   * a CTE body runs unchanged.
    */
   @VisibleForTesting
   static String materialized(String query, long maxRows) {
@@ -250,11 +256,11 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
     // Newlines keep a trailing line comment in the query from swallowing the closing parenthesis.
     return """
         WITH %1$s AS MATERIALIZED (
-        SELECT *, row_number() OVER () AS %2$s FROM (
         %3$s
         )
-        )
-        SELECT * EXCLUDE (%2$s) FROM %1$s ORDER BY %2$s"""
+        SELECT * EXCLUDE (%2$s) FROM (
+        SELECT *, row_number() OVER () AS %2$s FROM %1$s
+        ) ORDER BY %2$s"""
         .formatted(RESULT_CTE, RESULT_ROW, body);
   }
 
