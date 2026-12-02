@@ -17,6 +17,7 @@ package com.datasqrl.flinkrunner.connector.duckdb;
 
 import com.datasqrl.flinkrunner.connector.duckdb.DuckDbDatabase.StatementTask;
 import com.datasqrl.flinkrunner.connector.duckdb.DuckDbValueConverter.ColumnReader;
+import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.DatabaseClosedException;
 import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.QueryRejectedException;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -176,15 +177,20 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
       result = CompletableFuture.failedFuture(e);
     }
 
-    if (!execution) {
-      return result;
-    }
     return result.exceptionally(
         error -> {
-          if (QueryErrors.failsLookup(error)) {
-            // Not a failed query. The failed lookup makes Flink restart the task, which reopens the
-            // database.
-            throw new CompletionException(QueryErrors.unwrap(error));
+          var cause = QueryErrors.unwrap(error);
+          if (cause instanceof DatabaseClosedException) {
+            // The database closes with its last lookup function, so the task is ending. A failed
+            // lookup would fail it instead, for example when the job stops with a savepoint, which
+            // holds the input of this lookup. Flink drops the empty result: it closes the task's
+            // mailbox before it closes the function.
+            return List.of();
+          }
+          if (!execution || QueryErrors.failsLookup(error)) {
+            // With the execution column: not a failed query. The failed lookup makes Flink restart
+            // the task, which reopens the database.
+            throw new CompletionException(cause);
           }
           return List.of(
               executionRow(key, elapsedMillis(startNanos), 0L, 0L, 0L, QueryErrors.format(error)));

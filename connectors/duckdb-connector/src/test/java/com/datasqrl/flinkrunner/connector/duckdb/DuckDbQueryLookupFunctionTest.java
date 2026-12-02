@@ -65,6 +65,10 @@ class DuckDbQueryLookupFunctionTest {
       "SELECT CASE WHEN r < 500000 THEN r ELSE CAST(error('boom') AS BIGINT) END AS id"
           + " FROM range(1000000) t(r)";
 
+  private static final String ENDLESS_QUERY =
+      "SELECT count(*)::VARCHAR AS record_id FROM range(1000000) a CROSS JOIN range(1000000) b"
+          + " WHERE (a.range * b.range) % 7 = 3";
+
   private static final String TWO_ROWS =
       "SELECT * FROM (VALUES ('r1', map(['k'], ['v1'])), ('r2', map(['k'], ['v2'])))"
           + " AS t(record_id, data)";
@@ -356,6 +360,28 @@ class DuckDbQueryLookupFunctionTest {
                     .get(10, TimeUnit.SECONDS))
         .isInstanceOf(ExecutionException.class)
         .hasMessageContaining("missing");
+  }
+
+  // With and without the execution column. Flink fails the task when a lookup fails.
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void givenLookupsInFlight_whenFunctionCloses_thenTheyEndWithoutRows(boolean execution)
+      throws Exception {
+    var function =
+        open(
+            new DuckDbQueryLookupFunction(
+                SCHEMA, KEYS, execution, TestDuckDbConfig.withMaxConcurrent(1), 100, Map.of()));
+    // One query thread: the first lookup runs and the second waits in the queue.
+    var running = function.asyncLookup(key(ENDLESS_QUERY));
+    var queued = function.asyncLookup(key(ENDLESS_QUERY));
+    Thread.sleep(500);
+    assertThat(running).isNotDone();
+
+    function.close();
+    functions.remove(function);
+
+    assertThat(running.get(10, TimeUnit.SECONDS)).isEmpty();
+    assertThat(queued.get(10, TimeUnit.SECONDS)).isEmpty();
   }
 
   @Test

@@ -15,7 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.duckdb;
 
-import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.QueryRejectedException;
+import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.DatabaseClosedException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -283,10 +283,10 @@ final class DuckDbDatabase implements AutoCloseable {
   private void closeDatabase(Duration wait) {
     executor.shutdownNow();
     // Nobody waits for these lookups anymore. Failing them also lets go of the Flink operator
-    // behind their futures, which a query thread that DuckDB cannot stop would keep alive.
+    // behind their futures, which a query thread that DuckDB cannot stop would keep alive. The
+    // lookup function turns this exception into an empty result, so that it does not fail the task.
     for (var run : List.copyOf(inFlight)) {
-      run.result()
-          .completeExceptionally(new QueryRejectedException("The DuckDB database is closed"));
+      run.result().completeExceptionally(new DatabaseClosedException());
     }
     var closer =
         detachedDaemonThread(

@@ -86,4 +86,14 @@ final class QueryErrors {
       super(message, null, false, false);
     }
   }
+
+  /**
+   * What a lookup that is still queued or running ends with when its database closes. It has no
+   * stack trace, for the reason {@link QueryRejectedException} has none.
+   */
+  static final class DatabaseClosedException extends Exception {
+    DatabaseClosedException() {
+      super("The DuckDB database is closed", null, false, false);
+    }
+  }
 }

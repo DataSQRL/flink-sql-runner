@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.DatabaseClosedException;
 import com.datasqrl.flinkrunner.connector.duckdb.QueryErrors.QueryRejectedException;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -481,7 +482,8 @@ class DuckDbDatabaseTest {
 
       assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
       // The lookup is failed although DuckDB still runs its query, so nothing waits on it.
-      assertThatThrownBy(() -> reading.get(1, SECONDS)).hasMessageContaining("database is closed");
+      assertThatThrownBy(() -> reading.get(1, SECONDS))
+          .hasCauseInstanceOf(DatabaseClosedException.class);
       // The next database that opens logs this as an error.
       assertThat(DuckDbDatabase.stillClosing())
           .singleElement()
