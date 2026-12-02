@@ -65,7 +65,9 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
 
   // A keyword that starts a query that can be a CTE body, or an opening parenthesis.
   private static final Pattern CTE_BODY_START =
-      Pattern.compile("\\s*(?:(?:select|with|from|values)\\b|\\()", Pattern.CASE_INSENSITIVE);
+      Pattern.compile(
+          "(?:(?:select|with|from|values|table|pivot|pivot_wider|unpivot|pivot_longer)\\b|\\()",
+          Pattern.CASE_INSENSITIVE);
   private static final String RESULT_CTE = "__lookup_result";
   private static final String RESULT_ROW = "__lookup_row";
 
@@ -191,9 +193,11 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
 
   /**
    * Reads the result into rows. It stops when the lookup is done before the result is read, for
-   * example after a timeout: closing the result set is what stops DuckDB then.
+   * example after a timeout. For a statement that {@link #materialized} leaves unchanged, closing
+   * the result set is what stops DuckDB then.
    */
-  private Collection<RowData> collect(
+  @VisibleForTesting
+  Collection<RowData> collect(
       RowData key,
       String query,
       AtomicLong startNanos,
@@ -241,19 +245,18 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
    * rows are numbered on the scan of the CTE and not inside it, because the pipeline that feeds
    * row_number() OVER () runs on one thread, and inside the CTE that is the query's own scan.
    *
-   * <p>The LIMIT lets query.max-rows stop the query at one row too many. A statement that cannot be
-   * a CTE body runs unchanged.
+   * <p>The LIMIT lets query.max-rows stop the query at one row too many. Comments and semicolons
+   * around the query are dropped. A statement that cannot be a CTE body runs unchanged.
    */
   @VisibleForTesting
   static String materialized(String query, long maxRows) {
-    if (!CTE_BODY_START.matcher(query).lookingAt()) {
+    var body = Sql.body(query);
+    if (!CTE_BODY_START.matcher(body).lookingAt()) {
       return query;
     }
-    var body = Sql.stripTrailingSemicolons(query.strip());
     if (maxRows > 0 && maxRows < Long.MAX_VALUE) {
       body = "SELECT * FROM (\n%s\n) LIMIT %d".formatted(body, maxRows + 1);
     }
-    // Newlines keep a trailing line comment in the query from swallowing the closing parenthesis.
     return """
         WITH %1$s AS MATERIALIZED (
         %3$s
@@ -272,12 +275,9 @@ public final class DuckDbQueryLookupFunction extends AsyncLookupFunction {
       throws Exception {
     var directory = stripTrailingSlashes(outputPath);
     createLocalDirectory(directory);
-    // Newlines keep a trailing line comment in the query from swallowing the closing parenthesis.
     var copy =
         "COPY (\n%s\n) TO %s (FORMAT parquet, RETURN_STATS)"
-            .formatted(
-                Sql.stripTrailingSemicolons(query),
-                Sql.literal(directory + "/" + OUTPUT_FILE_NAME));
+            .formatted(Sql.body(query), Sql.literal(directory + "/" + OUTPUT_FILE_NAME));
 
     long files = 0;
     long records = 0;

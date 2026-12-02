@@ -20,12 +20,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.fs.FileSystem;
 import org.apache.flink.table.api.DataTypes;
@@ -189,16 +193,23 @@ class DuckDbQueryLookupFunctionTest {
         ) ORDER BY __lookup_row""";
     assertThat(DuckDbQueryLookupFunction.materialized("SELECT 1", 10)).isEqualTo(expected);
     assertThat(DuckDbQueryLookupFunction.materialized("  SELECT 1 ;\n", 10)).isEqualTo(expected);
+    assertThat(DuckDbQueryLookupFunction.materialized("-- a\n/* b */ SELECT 1; -- c", 10))
+        .isEqualTo(expected);
     assertThat(DuckDbQueryLookupFunction.materialized("SELECT 1", 0))
         .doesNotContain("LIMIT")
         .contains("MATERIALIZED (\nSELECT 1\n)");
     assertThat(DuckDbQueryLookupFunction.materialized("PRAGMA version", 10))
         .isEqualTo("PRAGMA version");
+    assertThat(DuckDbQueryLookupFunction.materialized("-- a\nPRAGMA version; -- b", 10))
+        .isEqualTo("-- a\nPRAGMA version; -- b");
   }
 
   @Test
   void givenEveryStatementShape_whenMaterialized_thenItRuns() throws Exception {
-    var function = function();
+    var config =
+        TestDuckDbConfig.named(
+            "statement-shapes", Map.of(), "CREATE VIEW one AS SELECT 'r1' AS record_id, 1 AS n");
+    var function = open(function(config));
     for (var query :
         List.of(
             "SELECT 'r1' AS record_id",
@@ -206,8 +217,21 @@ class DuckDbQueryLookupFunctionTest {
             "FROM (SELECT 'r1' AS record_id)",
             "VALUES ('r1')",
             "(SELECT 'r1' AS record_id)",
+            "TABLE one",
+            "PIVOT one ON n USING count(*)",
+            "pivot_wider one ON n USING count(*)",
+            "UNPIVOT one ON n INTO NAME name VALUE value",
+            "PIVOT_LONGER one ON n INTO NAME name VALUE value",
             "select 'r1' AS record_id -- trailing comment",
-            "SELECT 'r1' AS record_id;\n")) {
+            "SELECT 'r1' AS record_id;\n",
+            "-- leading comment\nSELECT 'r1' AS record_id",
+            "/* leading /* nested */ comment */ SELECT 'r1' AS record_id",
+            "SELECT 'r1' AS record_id; -- comment after the semicolon",
+            "SELECT 'r1' AS record_id; /* comment after the semicolon */ ;")) {
+      // Only the wrapped query has the wrapper's ORDER BY as its last operator.
+      assertThat(DuckDbQueryLookupFunction.materialized(query, 100))
+          .as(query)
+          .endsWith("ORDER BY __lookup_row");
       var rows = lookup(function, key(query));
       assertThat(rows).as(query).hasSize(2);
       assertThat(error(rows.get(1))).as(query).isNull();
@@ -219,7 +243,9 @@ class DuckDbQueryLookupFunctionTest {
       throws Exception {
     var output = tempDir.resolve("out/q1");
     var rows =
-        lookup(function(), key("SELECT 1 AS id UNION ALL SELECT 2 -- comment", output + "/"));
+        lookup(
+            function(),
+            key("-- leading\nSELECT 1 AS id UNION ALL SELECT 2; -- comment", output + "/"));
 
     assertThat(rows).hasSize(1);
     var execution = execution(rows.get(0));
@@ -333,41 +359,26 @@ class DuckDbQueryLookupFunctionTest {
   }
 
   @Test
-  void givenStreamedQuery_whenLookupIsFailed_thenResultIsNoLongerRead() throws Exception {
-    var schema =
-        schema(
-            DataTypes.FIELD("query", DataTypes.STRING()),
-            DataTypes.FIELD("record_id", DataTypes.STRING()));
-    // The sequence shows from a second query how far the first one got.
-    var config = TestDuckDbConfig.named("stops-reading", Map.of(), "CREATE SEQUENCE progress");
-    var function =
-        open(new DuckDbQueryLookupFunction(schema, new int[] {0}, false, config, 0, Map.of()));
-    var progress =
-        GenericRowData.of(StringData.fromString("SELECT nextval('progress') AS record_id"));
+  void givenLookupThatIsDone_whenItsResultIsRead_thenReadingStops() throws Exception {
+    var function = function(0);
+    var key = key("SELECT i::VARCHAR AS record_id FROM range(100000) t(i)");
+    // The lookup is done once three rows have been read, as after a timeout.
+    var polls = new AtomicInteger();
 
-    // Without the execution column the lookup returns the future that an extension fails. A query
-    // that starts with a comment is not materialized, so DuckDB runs it while its result is read.
-    var endless =
-        function.asyncLookup(
-            GenericRowData.of(
-                StringData.fromString(
-                    "-- streamed\nSELECT nextval('progress') AS record_id FROM range(10000000000)")));
-    // Long enough for the query to fill its first result chunks, so its result is being read.
-    Thread.sleep(200);
-    endless.completeExceptionally(new IllegalStateException("failed by an extension"));
+    try (var connection = DriverManager.getConnection("jdbc:duckdb:");
+        var statement = connection.createStatement()) {
+      assertThatThrownBy(
+              () ->
+                  function.collect(
+                      key,
+                      key.getString(0).toString(),
+                      new AtomicLong(),
+                      statement,
+                      () -> polls.incrementAndGet() > 3))
+          .isInstanceOf(CancellationException.class);
+    }
 
-    // Closing the result set stops DuckDB at its next chunk.
-    Thread.sleep(500);
-    long stoppedAt = sequenceValue(function, progress);
-    Thread.sleep(500);
-    assertThat(stoppedAt).isGreaterThan(1);
-    assertThat(sequenceValue(function, progress)).isEqualTo(stoppedAt + 1);
-  }
-
-  private static long sequenceValue(DuckDbQueryLookupFunction function, RowData key)
-      throws Exception {
-    var rows = function.asyncLookup(key).get(10, TimeUnit.SECONDS);
-    return Long.parseLong(rows.iterator().next().getString(1).toString());
+    assertThat(polls).hasValue(4);
   }
 
   @Test
