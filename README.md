@@ -395,6 +395,19 @@ The `sink.on-conflict.action` values map to the following PostgreSQL `ON CONFLIC
   Otherwise, the conflicting insert is silently skipped, so out-of-order events do not roll back newer state.
 - `ignore`: The existing row is kept, and the conflicting insert is silently skipped (`ON CONFLICT (...) DO NOTHING`).
 
+### Failover Handling for PostgreSQL Sinks
+
+`jdbc-sqrl` sinks ride out a database that restarts or moves, such as a primary switchover when its node is consolidated.
+A failed flush reconnects and is retried with exponential backoff (1s doubling up to 15s):
+
+| Options            | Default | Type     | Description                                                                                                                                      |
+|--------------------|---------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------|
+| sink.max-retries   | 3       | Integer  | Retries for any failed flush.                                                                                                                    |
+| sink.retry.timeout | 5 min   | Duration | Transient failures (lost connection, server shutting down or starting up, read-only server, deadlock, serialization failure) keep being retried until this elapses. |
+
+Unless the URL already sets them, sinks connect with `targetServerType=primary`, `tcpKeepAlive=true`, `connectTimeout=10` and `socketTimeout=900`,
+so they never write to a demoted primary and a vanished server cannot hang a flush forever.
+
 
 ### JSONB Type
 

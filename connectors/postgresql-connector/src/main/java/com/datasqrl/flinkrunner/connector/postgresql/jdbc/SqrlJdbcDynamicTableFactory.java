@@ -17,7 +17,9 @@ package com.datasqrl.flinkrunner.connector.postgresql.jdbc;
 
 import static com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.SINK_ON_CONFLICT;
 import static com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.SINK_ON_CONFLICT_COLUMN;
+import static com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.SINK_RETRY_TIMEOUT;
 import static com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.validateOnConflictOptions;
+import static com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.validateRetryOptions;
 import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.DRIVER;
 import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.LOOKUP_CACHE_MAX_ROWS;
 import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.LOOKUP_CACHE_MISSING_KEY;
@@ -52,7 +54,6 @@ import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.connector.jdbc.JdbcExecutionOptions;
 import org.apache.flink.connector.jdbc.core.database.JdbcFactoryLoader;
 import org.apache.flink.connector.jdbc.core.database.dialect.JdbcDialect;
-import org.apache.flink.connector.jdbc.core.table.sink.JdbcDynamicTableSink;
 import org.apache.flink.connector.jdbc.core.table.source.JdbcDynamicTableSource;
 import org.apache.flink.connector.jdbc.internal.options.InternalJdbcConnectionOptions;
 import org.apache.flink.connector.jdbc.internal.options.JdbcDmlOptions;
@@ -67,7 +68,7 @@ import org.apache.flink.util.Preconditions;
 
 /**
  * Factory for creating configured instances of {@link JdbcDynamicTableSource} and {@link
- * JdbcDynamicTableSink}.
+ * SqrlJdbcDynamicTableSink}.
  */
 @Internal
 @AutoService(Factory.class)
@@ -83,16 +84,18 @@ public class SqrlJdbcDynamicTableFactory implements DynamicTableSinkFactory {
     helper.validate();
     validateConfigOptions(config);
     validateOnConflictOptions(config, context.getPhysicalRowDataType());
+    validateRetryOptions(config);
     validateDataTypeWithJdbcDialect(
         config, context.getPhysicalRowDataType(), context.getClassLoader());
     var jdbcOptions = getJdbcOptions(config, context.getClassLoader());
 
-    return new JdbcDynamicTableSink(
+    return new SqrlJdbcDynamicTableSink(
         jdbcOptions,
         getJdbcExecutionOptions(config),
         getJdbcDmlOptions(
             jdbcOptions, context.getPhysicalRowDataType(), context.getPrimaryKeyIndexes()),
-        context.getPhysicalRowDataType());
+        context.getPhysicalRowDataType(),
+        config.get(SINK_RETRY_TIMEOUT));
   }
 
   private static void validateDataTypeWithJdbcDialect(
@@ -107,7 +110,7 @@ public class SqrlJdbcDynamicTableFactory implements DynamicTableSinkFactory {
     final var builder =
         InternalJdbcConnectionOptions.builder()
             .setClassLoader(classLoader)
-            .setDBUrl(readableConfig.get(URL))
+            .setDBUrl(SqrlPostgresUrl.withSinkDefaults(readableConfig.get(URL)))
             .setTableName(readableConfig.get(TABLE_NAME))
             .setDialect(loadDialect(readableConfig, classLoader))
             .setParallelism(readableConfig.getOptional(SINK_PARALLELISM).orElse(null))
@@ -194,6 +197,7 @@ public class SqrlJdbcDynamicTableFactory implements DynamicTableSinkFactory {
     optionalOptions.add(SINK_PARALLELISM);
     optionalOptions.add(SINK_ON_CONFLICT);
     optionalOptions.add(SINK_ON_CONFLICT_COLUMN);
+    optionalOptions.add(SINK_RETRY_TIMEOUT);
     optionalOptions.add(MAX_RETRY_TIMEOUT);
     optionalOptions.add(LookupOptions.CACHE_TYPE);
     optionalOptions.add(LookupOptions.PARTIAL_CACHE_EXPIRE_AFTER_ACCESS);
@@ -215,6 +219,7 @@ public class SqrlJdbcDynamicTableFactory implements DynamicTableSinkFactory {
             SINK_BUFFER_FLUSH_MAX_ROWS,
             SINK_BUFFER_FLUSH_INTERVAL,
             SINK_MAX_RETRIES,
+            SINK_RETRY_TIMEOUT,
             MAX_RETRY_TIMEOUT,
             SCAN_FETCH_SIZE,
             SCAN_AUTO_COMMIT)

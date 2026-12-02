@@ -15,6 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.postgresql.jdbc;
 
+import java.time.Duration;
 import lombok.AccessLevel;
 import lombok.NoArgsConstructor;
 import org.apache.flink.configuration.ConfigOption;
@@ -39,6 +40,22 @@ public class SqrlPostgresOptions {
 
   public static final ConfigOption<String> SINK_ON_CONFLICT_COLUMN =
       ConfigOptions.key("sink.on-conflict.timestamp-column").stringType().noDefaultValue();
+
+  public static final ConfigOption<Duration> SINK_RETRY_TIMEOUT =
+      ConfigOptions.key("sink.retry.timeout")
+          .durationType()
+          .defaultValue(Duration.ofMinutes(5))
+          .withDescription(
+              "How long the sink keeps retrying a flush that fails with a transient error, such as"
+                  + " a lost connection or a primary switchover.");
+
+  public static void validateRetryOptions(ReadableConfig tableOptions) {
+    if (tableOptions.get(SINK_RETRY_TIMEOUT).isNegative()) {
+      throw new IllegalArgumentException(
+          "'%s' must not be negative, but is %s."
+              .formatted(SINK_RETRY_TIMEOUT.key(), tableOptions.get(SINK_RETRY_TIMEOUT)));
+    }
+  }
 
   public static void validateOnConflictOptions(ReadableConfig tableOptions, DataType dataType) {
     var onConflict = tableOptions.get(SINK_ON_CONFLICT);
