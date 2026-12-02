@@ -225,6 +225,8 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     }
 
     assertThat(split.watermarks()).containsExactlyElementsOf(expected);
+    // The split asks the brokers for its first row, and not again once they have confirmed.
+    assertThat(source.broker.checks).isOne();
   }
 
   @Test
@@ -247,21 +249,6 @@ class KafkaRecordTimestampWatermarkStrategyTest {
     split.check();
 
     assertThat(split.watermarks()).containsExactly(recordWatermark(timestamp));
-  }
-
-  @Test
-  void testSplitStopsAskingBrokersOnceTheyConfirmLogAppendTime() {
-    // A split busy reading asks for its first row, and during warm-up until the brokers confirm.
-    var source = new Source(IDLE_ADVANCE_CONFIG, ONE_HOUR_MILLIS);
-    var split = source.newSplit();
-
-    for (int i = 0; i < 5; i++) {
-      split.appendAndRead();
-      split.check();
-      source.advanceMillis(IDLE_ADVANCE_TIMEOUT_MILLIS / 2);
-    }
-
-    assertThat(source.broker.checks).isOne();
   }
 
   @Test
