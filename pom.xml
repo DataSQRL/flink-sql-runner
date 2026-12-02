@@ -353,6 +353,22 @@
         </plugin>
 
         <plugin>
+          <groupId>de.qaware.maven</groupId>
+          <artifactId>go-offline-maven-plugin</artifactId>
+          <configuration>
+            <!-- Surefire and Failsafe load their JUnit provider only when tests run, so go-offline misses it -->
+            <dynamicDependencies>
+              <DynamicDependency>
+                <groupId>org.apache.maven.surefire</groupId>
+                <artifactId>surefire-junit-platform</artifactId>
+                <version>${maven-surefire-plugin.version}</version>
+                <repositoryType>PLUGIN</repositoryType>
+              </DynamicDependency>
+            </dynamicDependencies>
+          </configuration>
+        </plugin>
+
+        <plugin>
           <groupId>io.sundr</groupId>
           <artifactId>sundr-maven-plugin</artifactId>
           <version>${sundr-maven-plugin.version}</version>
