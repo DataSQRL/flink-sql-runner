@@ -18,25 +18,18 @@ package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 import com.datasqrl.flinkrunner.camel.CursorSource;
 import com.datasqrl.flinkrunner.camel.Request;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitReader;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordContext;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.RateLimiter;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
+import java.util.function.Supplier;
 import org.apache.camel.Exchange;
 import org.apache.camel.support.MessageHelper;
-import org.apache.flink.connector.base.source.reader.RecordsBySplits;
-import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
-import org.apache.flink.metrics.Counter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,8 +41,11 @@ import org.slf4j.LoggerFactory;
  * After the last page, a poll whose position advanced requests again straight away; otherwise it is
  * complete, and the next one starts after the poll interval. In full-refresh mode every poll pages
  * through everything from the start position once. Every record of a poll carries the poll's
- * timestamp T. After a restore, a poll that had already emitted rows is re-run with the same T: an
+ * timestamp T. After a restore, a poll that was in progress is re-run with the same T: an
  * incremental poll from the checkpointed position, a full refresh from the start.
+ *
+ * <p>A poll's start is handed to the emitter in a fetch of its own, before the first request, and
+ * its end once the last page is read, with or without records.
  *
  * <p>With a lookback, every request starts that far before the position, and the position stays at
  * the highest one emitted, so re-read records don't move it back or count as progress.
@@ -58,20 +54,20 @@ import org.slf4j.LoggerFactory;
  * is the emitter's.
  */
 final class CursorSplitReader<OUT, POS, IN, R>
-    implements SplitReader<CursorRecord<R, POS>, CursorSplit<POS>> {
+    extends CamelSplitReader<CursorRecord<R, POS>, CursorSplit<POS>> {
 
   private static final Logger LOG = LoggerFactory.getLogger(CursorSplitReader.class);
 
-  private static final int MAX_LOGGED_RECORD = 500;
+  /** A mapped record with its position. Only an emitted record has one. */
+  record Positioned<OUT, POS>(OUT value, POS position) {}
 
   private final CursorSettings<OUT, POS, IN, R> settings;
   private final CursorSource<OUT, POS, IN> source;
   private final CamelRuntime runtime;
+  private final RecordMapper<IN, Positioned<OUT, POS>, R> mapper;
   private final RateLimiter rateLimiter;
-  private final Counter droppedRecords;
-  private final Counter failedRecords;
 
-  private String splitId;
+  private POS startPosition;
   private POS position;
   private PollClock clock;
   private long resumeT = PollClock.NONE;
@@ -90,87 +86,91 @@ final class CursorSplitReader<OUT, POS, IN, R>
   private POS lowestAllowedPosition;
 
   private long unitT = PollClock.NONE;
-  private boolean unitStarted;
 
   CursorSplitReader(
       CursorSettings<OUT, POS, IN, R> settings,
       CamelRuntime runtime,
-      Counter droppedRecords,
-      Counter failedRecords) {
+      RecordMapper<IN, Positioned<OUT, POS>, R> mapper) {
+    super(runtime, settings.common().fetchTimeout());
     this.settings = settings;
     this.source = settings.source();
     this.runtime = runtime;
+    this.mapper = mapper;
     this.rateLimiter = new RateLimiter(settings.poll().rateLimitPerMinute());
-    this.droppedRecords = droppedRecords;
-    this.failedRecords = failedRecords;
   }
 
   @Override
-  public RecordsWithSplitIds<CursorRecord<R, POS>> fetch() throws IOException {
-    if (splitId == null) {
-      return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
+  protected void open(CursorSplit<POS> split) {
+    try {
+      startPosition = settings.startPositionOrInitial();
+    } catch (IOException e) {
+      throw new IllegalStateException("Cannot read the configured start position", e);
     }
-    List<CursorRecord<R, POS>> records = new ArrayList<>();
-    long timeoutMs = settings.poll().fetchTimeout().toMillis();
-    if (pending == null) {
-      long wait = nextPollAt - System.currentTimeMillis();
-      if (wait > 0) {
-        sleepQuietly(Math.min(wait, timeoutMs));
-        return result(records, false);
-      }
-      startPoll(records);
-    }
+    position = split.position() != null ? split.position() : startPosition;
+    clock = new PollClock(split.lastT(), split.unitT());
+    resumeT = split.unitT();
+    LOG.info(
+        "Reading in cursor mode from position {}{}",
+        position,
+        resumeT != PollClock.NONE ? ", resuming the poll at " + resumeT : "");
+  }
 
-    rateLimiter.acquire();
+  @Override
+  protected boolean fetch(List<CursorRecord<R, POS>> records) throws IOException {
+    if (pending == null) {
+      if (waitUntil(nextPollAt, fetchTimeoutMs)) {
+        // Handed over before the request, which may take a while to answer.
+        startPoll(records);
+      }
+      return false;
+    }
+    if (!rateLimiter.tryAcquire(fetchTimeoutMs)) {
+      return false;
+    }
     Request request = pending;
     Exchange response =
-        runtime.sendWithRetries(
+        runtime.send(
             request.uri(),
             exchange -> {
               exchange.getMessage().setBody(request.body());
               exchange.getMessage().getHeaders().putAll(request.headers());
             },
-            timeoutMs);
+            fetchTimeoutMs);
     if (response == null) {
       // Failed, or backing off: the same request goes out again on a later fetch.
-      return result(records, false);
+      return false;
     }
-
-    long row = 0;
+    long rows = 0;
     for (IN raw : source.records(response)) {
-      addRecord(raw, new RecordContext(unitT, response, ++row), records);
+      addRecord(raw, new RecordContext(unitT, response, ++rows), records);
     }
     // records() may have consumed a streamed body that next() reads as well.
     MessageHelper.resetStreamCache(response.getMessage());
-
     Optional<Request> nextPage = source.next(response);
     if (nextPage.isPresent()) {
       pending = nextPage.get();
-    } else if (!settings.fullRefresh() && !Objects.equals(position, requestedFrom)) {
+      return false;
+    }
+    if (!settings.fullRefresh() && !Objects.equals(position, requestedFrom)) {
       // Caught up with this request but not necessarily with the source: ask again.
       requestSince(position);
-    } else {
-      return result(records, completePoll(records));
+      return false;
     }
-    return result(records, false);
+    if (!settings.fullRefresh()) {
+      requireNotCutOff(request, rows);
+    }
+    return completePoll(records);
   }
 
-  private void startPoll(List<CursorRecord<R, POS>> records) throws IOException {
-    if (resumeT != PollClock.NONE) {
-      // Re-run the poll that was half emitted at the checkpoint, with the same timestamp.
-      unitT = resumeT;
-      resumeT = PollClock.NONE;
-      records.add(CursorRecord.unitStart(unitT));
-      unitStarted = true;
-    } else {
-      unitT = clock.next();
-      unitStarted = false;
-    }
-    POS from = settings.fullRefresh() ? settings.startPositionOrInitial() : position;
+  private void startPoll(List<CursorRecord<R, POS>> records) {
+    // A poll that was in progress at the checkpoint is re-run with the same timestamp.
+    unitT = resumeT != PollClock.NONE ? resumeT : clock.next();
+    resumeT = PollClock.NONE;
+    records.add(CursorRecord.unitStart(unitT));
     if (settings.fullRefresh()) {
-      position = from;
+      position = startPosition;
     }
-    requestSince(from);
+    requestSince(position);
   }
 
   private void requestSince(POS from) {
@@ -180,34 +180,47 @@ final class CursorSplitReader<OUT, POS, IN, R>
     pending = source.request(lowestAllowedPosition);
   }
 
+  /**
+   * A full page that left the position where it was would be requested again on every poll, and the
+   * records behind it never read.
+   */
+  private void requireNotCutOff(Request request, long rows) throws IOException {
+    if (request.limit() != Request.NO_LIMIT && rows >= request.limit()) {
+      throw new IOException(
+          "A request of "
+              + source.getClass().getName()
+              + " returned "
+              + rows
+              + " records, as many as its limit of "
+              + request.limit()
+              + " allows, and none of them moved the position past "
+              + position
+              + ": they were dropped, failed to map, or share that position. The records after"
+              + " them would never be read. Filter in the request instead of in map(), or page"
+              + " with next() instead of a limit.");
+    }
+  }
+
   /** Ends the poll. Returns whether the split is finished. */
   private boolean completePoll(List<CursorRecord<R, POS>> records) {
-    if (unitStarted) {
-      records.add(CursorRecord.unitEnd(unitT));
-    }
+    records.add(CursorRecord.unitEnd(unitT));
     pending = null;
     unitT = PollClock.NONE;
-    unitStarted = false;
     nextPollAt = settings.poll().pollSchedule().nextPollAt(System.currentTimeMillis());
+    if (settings.poll().bounded()) {
+      LOG.info("Completed the single poll of a bounded cursor source, finishing");
+    }
     return settings.poll().bounded();
   }
 
   private void addRecord(IN raw, RecordContext context, List<CursorRecord<R, POS>> records)
       throws IOException {
-    OUT value;
-    POS recordPosition;
-    try {
-      value = source.map(raw);
-      if (value == null) {
-        droppedRecords.inc();
-        return;
-      }
-      recordPosition = source.position(value);
-    } catch (Exception e) {
-      failedRecords.inc();
-      LOG.warn("Skipping a record that failed to map. Record: {}", truncated(raw), e);
+    Supplier<String> description = () -> "record " + RecordMapper.truncated(raw);
+    Positioned<OUT, POS> mapped = mapper.map(raw, description);
+    if (mapped == null) {
       return;
     }
+    POS recordPosition = mapped.position();
     if (!settings.fullRefresh() && isBefore(recordPosition, lowestAllowedPosition)) {
       // Restoring from a position that a later record undercut would lose the records
       // between them.
@@ -219,25 +232,11 @@ final class CursorSplitReader<OUT, POS, IN, R>
               + ". Records must be returned in position order.");
     }
     lowestAllowedPosition = recordPosition;
-    if (!unitStarted) {
-      records.add(CursorRecord.unitStart(unitT));
-      unitStarted = true;
-    }
     if (!isBefore(recordPosition, position)) {
       position = recordPosition;
     }
-    records.add(CursorRecord.record(convert(value, context), position, unitT));
-  }
-
-  /** The converted record, or {@code null} when the converter fails: its position still counts. */
-  private R convert(OUT value, RecordContext context) {
-    try {
-      return settings.converter().convert(value, context);
-    } catch (Exception e) {
-      failedRecords.inc();
-      LOG.warn("Skipping a record that failed to convert. Record: {}", truncated(value), e);
-      return null;
-    }
+    // A record the converter fails on is null, and its position still counts.
+    records.add(CursorRecord.record(mapper.convert(mapped, context, description), position, unitT));
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"})
@@ -246,62 +245,5 @@ final class CursorSplitReader<OUT, POS, IN, R>
         && b != null
         && a.getClass() == b.getClass()
         && comparable.compareTo(b) < 0;
-  }
-
-  private RecordsWithSplitIds<CursorRecord<R, POS>> result(
-      List<CursorRecord<R, POS>> records, boolean finished) {
-    String id = splitId;
-    if (finished) {
-      LOG.info("Completed the single poll of a bounded cursor source, finishing");
-      splitId = null;
-    }
-    return new RecordsBySplits<>(
-        records.isEmpty() ? Map.of() : Map.of(id, records), finished ? Set.of(id) : Set.of());
-  }
-
-  private static String truncated(Object raw) {
-    String text = String.valueOf(raw);
-    return text.length() <= MAX_LOGGED_RECORD ? text : text.substring(0, MAX_LOGGED_RECORD) + "...";
-  }
-
-  private static void sleepQuietly(long millis) {
-    try {
-      Thread.sleep(millis);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
-  }
-
-  @Override
-  public void handleSplitsChanges(SplitsChange<CursorSplit<POS>> splitsChanges) {
-    if (!(splitsChanges instanceof SplitsAddition)) {
-      throw new UnsupportedOperationException(
-          "Unsupported splits change " + splitsChanges.getClass());
-    }
-    for (CursorSplit<POS> split : splitsChanges.splits()) {
-      splitId = split.splitId();
-      try {
-        position = split.position() != null ? split.position() : settings.startPositionOrInitial();
-      } catch (IOException e) {
-        throw new IllegalStateException("Cannot read the configured start position", e);
-      }
-      clock = new PollClock(split.lastT());
-      resumeT = split.unitT();
-      clock.observe(resumeT);
-      LOG.info(
-          "Reading in cursor mode from position {}{}",
-          position,
-          resumeT != PollClock.NONE ? ", resuming the poll at " + resumeT : "");
-    }
-  }
-
-  @Override
-  public void wakeUp() {
-    // fetch() blocks for at most the fetch timeout, plus one Camel request.
-  }
-
-  @Override
-  public void close() {
-    // The CamelContext belongs to the reader, which outlives this fetcher.
   }
 }

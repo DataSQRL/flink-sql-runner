@@ -37,7 +37,7 @@ class RecentChangesIT {
    * waiting for it on cancel after 30 seconds. The source's own retry backs off instead.
    */
   @Test
-  void tooManyRequestsFailsWithoutWaitingForRetryAfter() throws Exception {
+  void givenTooManyRequests_whenExecuting_thenFailsWithoutWaitingForRetryAfter() throws Exception {
     try (TestHttpServer api =
         new TestHttpServer(
             "/w/api.php",

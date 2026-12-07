@@ -16,42 +16,15 @@
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
-import java.util.Objects;
 import org.apache.flink.api.connector.source.SourceSplit;
 
 /**
- * The single split of a Camel source. In ack mode the source system tracks delivery, so the split
- * carries no read position: unacknowledged messages are redelivered by the system after a restore.
+ * The single split of an ack-mode source. The source system tracks delivery, so the split carries
+ * no read position: unacknowledged messages are redelivered by the system after a restore.
  */
-public final class AckSplit implements SourceSplit {
+public record AckSplit(String splitId) implements SourceSplit {
 
-  private final String splitId;
-
-  public AckSplit() {
-    this(CamelSplitEnumerator.SPLIT_ID);
-  }
-
-  AckSplit(String splitId) {
-    this.splitId = splitId;
-  }
-
-  @Override
-  public String splitId() {
-    return splitId;
-  }
-
-  @Override
-  public boolean equals(Object o) {
-    return o instanceof AckSplit other && splitId.equals(other.splitId);
-  }
-
-  @Override
-  public int hashCode() {
-    return Objects.hashCode(splitId);
-  }
-
-  @Override
-  public String toString() {
-    return "AckSplit{" + splitId + "}";
+  static AckSplit initial() {
+    return new AckSplit(CamelSplitEnumerator.SPLIT_ID);
   }
 }

@@ -34,6 +34,13 @@ import org.apache.camel.Exchange;
  * >=}) must page with {@code next}, never with a LIMIT, so a burst of rows sharing one position
  * can't be cut off.
  *
+ * <p>Only an emitted record has a position: one that {@link #map(Object)} drops or throws on leaves
+ * the position where it is, and is requested again until a later record is emitted. That is
+ * harmless for a response that holds everything, but a response capped by a LIMIT that consists of
+ * such records hides everything after it for good. A request with a LIMIT declares it with {@link
+ * Request#limit(int)}, so that the source fails instead; better still, filter in the request rather
+ * than in {@code map}.
+ *
  * <p>With a lookback, each request starts at {@link #rewind(Object, Duration)} of the position, so
  * rows that concurrent writers committed late are read on the next request. Re-read records are
  * emitted again but never move the position back.
@@ -79,7 +86,10 @@ public interface CursorSource<OUT, POS, IN> extends Serializable {
     return List.of((IN) body);
   }
 
-  /** Per-record filter/map. Returning {@code null} drops the record; throwing skips it. */
+  /**
+   * Per-record filter/map. Returning {@code null} drops the record; throwing skips it, or fails the
+   * job if the source is set up to. Neither moves the position.
+   */
   OUT map(IN record) throws Exception;
 
   /** The position of an emitted record. */

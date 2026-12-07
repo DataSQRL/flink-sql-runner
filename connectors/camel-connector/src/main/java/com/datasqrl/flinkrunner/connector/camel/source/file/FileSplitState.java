@@ -16,8 +16,6 @@
 package com.datasqrl.flinkrunner.connector.camel.source.file;
 
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -27,15 +25,18 @@ import java.util.Set;
 final class FileSplitState {
 
   private final String splitId;
-  private final Map<String, Long> seen;
+  private final SeenSet seen;
   private long lastT;
   private long unitT;
   private String unitKey;
   private long lastUnitRows;
 
-  FileSplitState(FileSplit split) {
+  /**
+   * @param unitReplacesSeen whether a completed unit replaces the seen-set, see {@link SeenSet}
+   */
+  FileSplitState(FileSplit split, boolean unitReplacesSeen) {
     this.splitId = split.splitId();
-    this.seen = new HashMap<>(split.seen());
+    this.seen = new SeenSet(split.seen(), unitReplacesSeen);
     this.lastT = split.lastT();
     this.unitT = split.unitT();
     this.unitKey = split.unitKey();
@@ -51,20 +52,9 @@ final class FileSplitState {
     unitKey = key;
   }
 
-  /** A file unit is fully emitted: its version is seen from now on. */
-  void fileCompleted(long t, String key, long rows, long at) {
-    seen.put(key, at);
-    unitCompleted(t, rows);
-  }
-
-  /** A listing unit is fully emitted: the seen-set becomes that listing. */
-  void listingCompleted(long t, Set<String> keys, long rows, long at) {
-    seen.clear();
-    keys.forEach(key -> seen.put(key, at));
-    unitCompleted(t, rows);
-  }
-
-  private void unitCompleted(long t, long rows) {
+  /** A unit is fully emitted: its versions are seen from now on. */
+  void unitCompleted(long t, Set<String> keys, long rows, long at) {
+    seen.unitRead(keys, at);
     lastT = Math.max(lastT, t);
     unitT = PollClock.NONE;
     unitKey = null;
@@ -78,18 +68,12 @@ final class FileSplitState {
     unitKey = null;
   }
 
-  /**
-   * A listing contained these versions at {@code at}. Versions no listing has contained for {@code
-   * retentionMs} are evicted.
-   */
+  /** A listing contained these versions at {@code at}. */
   void listed(Set<String> keys, long at, long retentionMs) {
-    for (String key : keys) {
-      seen.computeIfPresent(key, (k, lastListed) -> at);
-    }
-    seen.values().removeIf(lastListed -> lastListed < at - retentionMs);
+    seen.listed(keys, at, retentionMs);
   }
 
   FileSplit toSplit() {
-    return new FileSplit(splitId, seen, lastT, unitT, unitKey, lastUnitRows);
+    return new FileSplit(splitId, seen.toMap(), lastT, unitT, unitKey, lastUnitRows);
   }
 }

@@ -16,7 +16,6 @@
 package com.datasqrl.flinkrunner.connector.camel.source;
 
 import java.io.IOException;
-import java.time.Duration;
 import org.apache.camel.Consumer;
 import org.apache.camel.Endpoint;
 import org.apache.camel.Exchange;
@@ -38,6 +37,9 @@ import org.slf4j.LoggerFactory;
  * an exponential backoff: {@link #begin} skips polls until then. The fetcher fails the job once
  * {@code maxAttempts} attempts in a row have failed. A successful poll, even an empty one, or a
  * received exchange resets the count.
+ *
+ * <p>With retries off, the first failure the fetcher records fails the job, and Camel's own polls
+ * are not watched: Camel logs a failed poll and polls again.
  */
 @Internal
 public final class PollErrors implements PollingConsumerPollStrategy, ExceptionHandler {
@@ -45,21 +47,21 @@ public final class PollErrors implements PollingConsumerPollStrategy, ExceptionH
   private static final Logger LOG = LoggerFactory.getLogger(PollErrors.class);
 
   private final String endpointUri;
-  private final int maxAttempts;
-  private final Duration initialBackoff;
-  private final Duration maxBackoff;
+  private final RetrySettings retry;
 
   private int consecutiveFailures;
   private long failures;
   private Throwable lastFailure;
   private long nextAttemptAt;
 
-  public PollErrors(
-      String endpointUri, int maxAttempts, Duration initialBackoff, Duration maxBackoff) {
+  public PollErrors(String endpointUri, RetrySettings retry) {
     this.endpointUri = URISupport.sanitizeUri(endpointUri);
-    this.maxAttempts = maxAttempts;
-    this.initialBackoff = initialBackoff;
-    this.maxBackoff = maxBackoff;
+    this.retry = retry;
+  }
+
+  /** Whether failed fetches are retried, so Camel's own polls have to report their failures. */
+  boolean retries() {
+    return retry.enabled();
   }
 
   /** Called by Camel before each scheduled poll. Skips polls while backing off. */
@@ -124,16 +126,16 @@ public final class PollErrors implements PollingConsumerPollStrategy, ExceptionH
     failures++;
     consecutiveFailures++;
     lastFailure = cause;
-    long backoff =
-        Math.min(
-            maxBackoff.toMillis(),
-            initialBackoff.toMillis() << Math.min(consecutiveFailures - 1, 30));
+    if (!retry.enabled()) {
+      return;
+    }
+    long backoff = retry.backoff(consecutiveFailures).toMillis();
     nextAttemptAt = System.currentTimeMillis() + backoff;
     LOG.warn(
         "Fetch from {} failed (attempt {} of {}), retrying in {} ms",
         endpointUri,
         consecutiveFailures,
-        maxAttempts,
+        retry.maxAttempts(),
         backoff,
         cause);
   }
@@ -143,20 +145,25 @@ public final class PollErrors implements PollingConsumerPollStrategy, ExceptionH
     return failures;
   }
 
-  synchronized int consecutiveFailures() {
+  /** Failed attempts since the last success, also reported as a metric. */
+  public synchronized int consecutiveFailures() {
     return consecutiveFailures;
   }
 
   /** Called on the fetcher thread. Throwing fails the source reader, and with it the job. */
   synchronized void checkAttempts() throws IOException {
-    if (consecutiveFailures >= maxAttempts) {
-      throw new IOException(
-          "Giving up on "
-              + endpointUri
-              + " after "
-              + consecutiveFailures
-              + " failed attempts in a row",
-          lastFailure);
+    if (consecutiveFailures == 0 || consecutiveFailures < retry.maxAttempts()) {
+      return;
     }
+    if (!retry.enabled()) {
+      throw new IOException("Fetch from " + endpointUri + " failed", lastFailure);
+    }
+    throw new IOException(
+        "Giving up on "
+            + endpointUri
+            + " after "
+            + consecutiveFailures
+            + " failed attempts in a row",
+        lastFailure);
   }
 }

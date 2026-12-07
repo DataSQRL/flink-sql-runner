@@ -17,29 +17,25 @@ package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 
 import com.datasqrl.flinkrunner.camel.CursorSource;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
-import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceReader;
 import com.datasqrl.flinkrunner.connector.camel.source.ContractTypes;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
-import com.datasqrl.flinkrunner.connector.camel.source.SplitListSerializer;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
+import com.datasqrl.flinkrunner.connector.camel.source.cursor.CursorSplitReader.Positioned;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSettings;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollingSourceBuilder;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.serialization.SerializerConfigImpl;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
-import org.apache.flink.api.connector.source.Boundedness;
-import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.api.connector.source.SplitEnumerator;
-import org.apache.flink.api.connector.source.SplitEnumeratorContext;
-import org.apache.flink.api.java.typeutils.ResultTypeQueryable;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
-import org.apache.flink.metrics.Counter;
 import org.apache.flink.util.InstantiationUtil;
 
 /**
@@ -64,16 +60,13 @@ import org.apache.flink.util.InstantiationUtil;
  * <p>The source has one split, so it reads on a single subtask regardless of parallelism.
  */
 @Internal
-public final class CamelCursorSource<R, POS>
-    implements Source<R, CursorSplit<POS>, List<CursorSplit<POS>>>, ResultTypeQueryable<R> {
+public final class CamelCursorSource<R, POS> extends CamelSource<R, CursorSplit<POS>> {
 
   private final CursorSettings<?, POS, ?, R> settings;
-  private final TypeInformation<R> producedType;
 
-  private CamelCursorSource(
-      CursorSettings<?, POS, ?, R> settings, TypeInformation<R> producedType) {
+  private CamelCursorSource(CursorSettings<?, POS, ?, R> settings) {
+    super(settings.common().producedType(), settings.poll().bounded());
     this.settings = settings;
-    this.producedType = producedType;
   }
 
   /** Emits what the source maps, typed by {@link CursorSource}'s first type argument. */
@@ -92,62 +85,46 @@ public final class CamelCursorSource<R, POS>
   }
 
   @Override
-  public Boundedness getBoundedness() {
-    return settings.poll().bounded() ? Boundedness.BOUNDED : Boundedness.CONTINUOUS_UNBOUNDED;
-  }
-
-  @Override
   public SourceReader<R, CursorSplit<POS>> createReader(SourceReaderContext readerContext)
       throws Exception {
     return createReader(settings, readerContext);
   }
 
   private static <OUT, POS, IN, R> SourceReader<R, CursorSplit<POS>> createReader(
-      CursorSettings<OUT, POS, IN, R> settings, SourceReaderContext readerContext)
-      throws Exception {
-    settings.converter().open(readerContext);
+      CursorSettings<OUT, POS, IN, R> settings, SourceReaderContext context) throws Exception {
+    SourceSettings<OUT, R> common = settings.common();
+    CursorSource<OUT, POS, IN> source = settings.source();
+    common.converter().open(context);
     CamelRuntime runtime =
-        new CamelRuntime(
-            readerContext.getUserCodeClassLoader().asClassLoader(),
-            settings.source(),
-            settings.componentOptions(),
-            null,
-            settings.poll().newPollErrors(settings.source().getClass().getName()),
-            endpoint -> {});
-    Counter dropped = readerContext.metricGroup().counter("numRecordsDropped");
-    Counter failed = readerContext.metricGroup().counter("numRecordsFailed");
-    return new CursorSourceReader<>(
-        () -> new CursorSplitReader<>(settings, runtime, dropped, failed),
-        settings.poll().pollWatermarks(),
+        CamelRuntime.sending(
+            contextFactory(source, common, context),
+            pollErrors(source.getClass().getName(), common, context));
+    RecordMapper<IN, Positioned<OUT, POS>, R> mapper =
+        new RecordMapper<>(
+            raw -> {
+              OUT value = source.map(raw);
+              return value == null ? null : new Positioned<>(value, source.position(value));
+            },
+            (mapped, recordContext) -> common.converter().convert(mapped.value(), recordContext),
+            common.recordFailureHandler(),
+            context.metricGroup());
+    return new CamelSourceReader<>(
+        () -> new CursorSplitReader<>(settings, runtime, mapper),
+        new CursorRecordEmitter<>(common.pollWatermarks()),
         runtime,
-        readerContext);
+        CursorSplitState::new,
+        CursorSplitState::toSplit,
+        context);
   }
 
   @Override
-  public SplitEnumerator<CursorSplit<POS>, List<CursorSplit<POS>>> createEnumerator(
-      SplitEnumeratorContext<CursorSplit<POS>> enumContext) {
-    return new CamelSplitEnumerator<>(enumContext, List.of(CursorSplit.initial()));
-  }
-
-  @Override
-  public SplitEnumerator<CursorSplit<POS>, List<CursorSplit<POS>>> restoreEnumerator(
-      SplitEnumeratorContext<CursorSplit<POS>> enumContext, List<CursorSplit<POS>> unassigned) {
-    return new CamelSplitEnumerator<>(enumContext, unassigned);
+  protected CursorSplit<POS> initialSplit() {
+    return CursorSplit.initial();
   }
 
   @Override
   public SimpleVersionedSerializer<CursorSplit<POS>> getSplitSerializer() {
     return new CursorSplitSerializer<>(settings.positionSerializer());
-  }
-
-  @Override
-  public SimpleVersionedSerializer<List<CursorSplit<POS>>> getEnumeratorCheckpointSerializer() {
-    return new SplitListSerializer<>(getSplitSerializer());
-  }
-
-  @Override
-  public TypeInformation<R> getProducedType() {
-    return producedType;
   }
 
   /**
@@ -156,11 +133,9 @@ public final class CamelCursorSource<R, POS>
    */
   @Internal
   public static final class Builder<OUT, POS, IN, R>
-      extends PollingSourceBuilder<Builder<OUT, POS, IN, R>> {
+      extends PollingSourceBuilder<OUT, R, Builder<OUT, POS, IN, R>> {
 
     private final CursorSource<OUT, POS, IN> source;
-    private final RecordConverter<OUT, R> converter;
-    private final TypeInformation<R> producedType;
     private TypeInformation<POS> positionType;
     private boolean fullRefresh;
     private Duration lookback = Duration.ZERO;
@@ -170,9 +145,8 @@ public final class CamelCursorSource<R, POS>
         CursorSource<OUT, POS, IN> source,
         RecordConverter<OUT, R> converter,
         TypeInformation<R> producedType) {
+      super(converter, producedType);
       this.source = Objects.requireNonNull(source, "source");
-      this.converter = Objects.requireNonNull(converter, "converter");
-      this.producedType = Objects.requireNonNull(producedType, "producedType");
     }
 
     /** The type of the position, which determines how it is written to state. */
@@ -229,15 +203,7 @@ public final class CamelCursorSource<R, POS>
       }
       return new CamelCursorSource<>(
           new CursorSettings<>(
-              source,
-              converter,
-              componentOptions(),
-              poll,
-              fullRefresh,
-              lookback,
-              positionSerializer,
-              start),
-          producedType);
+              source, sourceSettings(), poll, fullRefresh, lookback, positionSerializer, start));
     }
 
     private void checkLookback(TypeInformation<POS> posType) {

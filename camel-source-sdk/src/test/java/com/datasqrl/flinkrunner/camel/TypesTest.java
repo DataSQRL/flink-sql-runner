@@ -31,18 +31,18 @@ import org.junit.jupiter.api.Test;
 class TypesTest {
 
   @Test
-  void decimalRoundsHalfUpToTheScale() {
+  void givenTextBeyondScale_whenReadingDecimal_thenRoundedHalfUp() {
     assertThat(Types.decimal("12.345", 18, 2)).isEqualTo(new BigDecimal("12.35"));
   }
 
   @Test
-  void decimalReadsNumericAndTextNodes() {
+  void givenNumericAndTextNodes_whenReadingDecimal_thenScaledDecimal() {
     assertThat(Types.decimal(new DoubleNode(12.5), 18, 2)).isEqualTo(new BigDecimal("12.50"));
     assertThat(Types.decimal(new TextNode("12.5"), 18, 2)).isEqualTo(new BigDecimal("12.50"));
   }
 
   @Test
-  void decimalOfNothingIsNull() {
+  void givenNothing_whenReadingDecimal_thenNull() {
     assertThat(Types.decimal((String) null, 18, 2)).isNull();
     assertThat(Types.decimal((JsonNode) null, 18, 2)).isNull();
     assertThat(Types.decimal(NullNode.getInstance(), 18, 2)).isNull();
@@ -50,31 +50,31 @@ class TypesTest {
   }
 
   @Test
-  void decimalRejectsValuesBeyondThePrecision() {
+  void givenValueBeyondPrecision_whenReadingDecimal_thenRejected() {
     assertThatThrownBy(() -> Types.decimal("123.4", 4, 2)).isInstanceOf(ArithmeticException.class);
   }
 
   @Test
-  void instantReadsIsoAndSalesforceOffsets() {
+  void givenIsoAndSalesforceOffsets_whenReadingInstant_thenSameInstant() {
     Instant expected = Instant.parse("2026-11-19T10:15:30.123Z");
     assertThat(Types.instant(new TextNode("2026-11-19T10:15:30.123Z"))).isEqualTo(expected);
     assertThat(Types.instant(new TextNode("2026-11-19T10:15:30.123+0000"))).isEqualTo(expected);
   }
 
   @Test
-  void instantOfNothingIsNull() {
+  void givenNothing_whenReadingInstant_thenNull() {
     assertThat(Types.instant(null)).isNull();
     assertThat(Types.instant(NullNode.getInstance())).isNull();
     assertThat(Types.instant(MissingNode.getInstance())).isNull();
   }
 
   @Test
-  void dateUsesThePattern() {
+  void givenPattern_whenReadingDate_thenPatternIsUsed() {
     assertThat(Types.date("20261119", "yyyyMMdd")).isEqualTo(LocalDate.of(2026, 11, 19));
   }
 
   @Test
-  void truncateCutsLongText() {
+  void givenLongText_whenTruncating_thenTextIsCut() {
     assertThat(Types.truncate("abcdef", 3)).isEqualTo("abc...");
     assertThat(Types.truncate("ab", 3)).isEqualTo("ab");
     assertThat(Types.truncate(null, 3)).isEqualTo("null");

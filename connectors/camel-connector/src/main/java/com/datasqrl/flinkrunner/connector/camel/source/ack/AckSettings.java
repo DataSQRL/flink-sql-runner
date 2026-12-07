@@ -16,33 +16,20 @@
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
-import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
 import java.io.Serializable;
-import java.time.Duration;
-import java.util.Map;
 
 /** Everything an ack-mode source needs at runtime. Shipped to the task managers with the source. */
 record AckSettings<OUT, R>(
     AckSource<OUT> source,
-    RecordConverter<OUT, R> converter,
-    Map<String, String> componentOptions,
+    SourceSettings<OUT, R> common,
     String endpointUri,
-    Duration receiveTimeout,
     int maxPending,
-    int stopAfterEmptyPolls,
-    boolean pollWatermarks,
-    int retryMaxAttempts,
-    Duration retryInitialBackoff,
-    Duration retryMaxBackoff)
+    int stopAfterEmptyPolls)
     implements Serializable {
 
   /** A bounded source finishes after this many receives in a row return nothing. */
   boolean isBounded() {
     return stopAfterEmptyPolls > 0;
-  }
-
-  /** Fetch errors are retried and fail the job only when this is set. */
-  boolean retriesFetchErrors() {
-    return retryMaxAttempts > 0;
   }
 }

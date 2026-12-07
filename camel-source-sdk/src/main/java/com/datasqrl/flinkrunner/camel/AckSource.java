@@ -23,9 +23,9 @@ import org.apache.camel.Exchange;
  *
  * <p>{@link #map(Exchange)} is the per-record filter/map applied to every exchange the endpoint
  * delivers. It runs on the fetcher thread, never on the task's mailbox thread. Returning {@code
- * null} drops the record. Throwing skips the record and logs it. Dropped and failed exchanges are
- * still acknowledged once a checkpoint covering them completes, so they are not redelivered
- * forever.
+ * null} drops the record. Throwing skips the record and logs it, or fails the job if the source is
+ * set up to. Dropped and skipped exchanges are still acknowledged once a checkpoint covering them
+ * completes, so they are not redelivered forever.
  *
  * @param <OUT> the emitted record
  */
@@ -34,6 +34,9 @@ public interface AckSource<OUT> extends Serializable {
   /** The Camel consumer endpoint URI. */
   String endpoint();
 
-  /** Per-record filter/map. Returning {@code null} drops the record; throwing skips it. */
+  /**
+   * Per-record filter/map. Returning {@code null} drops the record; throwing skips it, or fails the
+   * job if the source is set up to.
+   */
   OUT map(Exchange exchange) throws Exception;
 }

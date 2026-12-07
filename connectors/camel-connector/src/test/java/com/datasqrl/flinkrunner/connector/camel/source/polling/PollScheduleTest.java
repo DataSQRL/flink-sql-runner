@@ -28,13 +28,13 @@ class PollScheduleTest {
   private static final long NOW = Instant.parse("2026-11-20T10:15:30Z").toEpochMilli();
 
   @Test
-  void intervalPollsThatLongAfterNow() {
+  void givenInterval_whenComputingNextPoll_thenThatLongAfterNow() {
     assertThat(PollSchedule.every(Duration.ofMinutes(5)).nextPollAt(NOW))
         .isEqualTo(NOW + Duration.ofMinutes(5).toMillis());
   }
 
   @Test
-  void cronPollsAtTheNextMatchingTimeInItsZone() {
+  void givenCronWithZone_whenComputingNextPoll_thenNextMatchingTimeInItsZone() {
     // A fixed offset: a named zone's rules change with local law and the JDK's tzdata.
     PollSchedule daily = PollSchedule.cron("0 0 6 * * ?", ZoneOffset.ofHours(-8));
 
@@ -44,7 +44,7 @@ class PollScheduleTest {
   }
 
   @Test
-  void cronAtAMatchingTimePollsAtTheNextOne() {
+  void givenCronAtMatchingTime_whenComputingNextPoll_thenNextMatchingTime() {
     PollSchedule everyMinute = PollSchedule.cron("0 * * * * ?", ZoneOffset.UTC);
     long onTheMinute = Instant.parse("2026-11-20T10:15:00Z").toEpochMilli();
 
@@ -53,14 +53,14 @@ class PollScheduleTest {
   }
 
   @Test
-  void rejectsAnInvalidCron() {
+  void givenInvalidCron_whenCreatingSchedule_thenRejected() {
     assertThatThrownBy(() -> PollSchedule.cron("every day", ZoneOffset.UTC))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("every day");
   }
 
   @Test
-  void rejectsANonPositiveInterval() {
+  void givenNonPositiveInterval_whenCreatingSchedule_thenRejected() {
     assertThatThrownBy(() -> PollSchedule.every(Duration.ZERO))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("positive");

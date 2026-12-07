@@ -27,7 +27,8 @@ class FixedWidthTest {
   private static final String EBCDIC = "IBM037";
 
   @Test
-  void decodesAndSplitsOnLineFeedAndNextLine() throws Exception {
+  void givenEbcdicBodyWithLineFeedAndNextLine_whenReadingLines_thenDecodedAndSplit()
+      throws Exception {
     Exchange file = new DefaultExchange(new DefaultCamelContext());
     file.getMessage().setBody("HDR\u0085ROW1\nROW2".getBytes(EBCDIC));
 

@@ -17,77 +17,20 @@ package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
-import java.util.Objects;
 import org.apache.flink.api.connector.source.SourceSplit;
 
 /**
  * The single split of a cursor-mode source: the position of the last emitted record, plus the
- * timestamps that keep T monotonic and let a restore re-run a half-emitted poll with the same T.
+ * timestamps that keep T monotonic and let a restore re-run a poll in progress with the same T.
+ *
+ * @param position the position of the last emitted record, or {@code null} before the first
+ * @param lastT the timestamp of the last completed poll, or {@link PollClock#NONE}
+ * @param unitT the timestamp of the poll in progress, or {@link PollClock#NONE}
  */
-public final class CursorSplit<POS> implements SourceSplit {
-
-  private final String splitId;
-  private final POS position;
-  private final long lastT;
-  private final long unitT;
-
-  /**
-   * @param position the position of the last emitted record, or {@code null} before the first
-   * @param lastT the timestamp of the last completed poll, or {@link PollClock#NONE}
-   * @param unitT the timestamp of the poll in progress, or {@link PollClock#NONE}
-   */
-  CursorSplit(String splitId, POS position, long lastT, long unitT) {
-    this.splitId = splitId;
-    this.position = position;
-    this.lastT = lastT;
-    this.unitT = unitT;
-  }
+public record CursorSplit<POS>(String splitId, POS position, long lastT, long unitT)
+    implements SourceSplit {
 
   static <POS> CursorSplit<POS> initial() {
     return new CursorSplit<>(CamelSplitEnumerator.SPLIT_ID, null, PollClock.NONE, PollClock.NONE);
-  }
-
-  @Override
-  public String splitId() {
-    return splitId;
-  }
-
-  POS position() {
-    return position;
-  }
-
-  long lastT() {
-    return lastT;
-  }
-
-  long unitT() {
-    return unitT;
-  }
-
-  @Override
-  public boolean equals(Object o) {
-    return o instanceof CursorSplit<?> other
-        && splitId.equals(other.splitId)
-        && Objects.equals(position, other.position)
-        && lastT == other.lastT
-        && unitT == other.unitT;
-  }
-
-  @Override
-  public int hashCode() {
-    return Objects.hash(splitId, position, lastT, unitT);
-  }
-
-  @Override
-  public String toString() {
-    return "CursorSplit{"
-        + splitId
-        + ", position="
-        + position
-        + ", lastT="
-        + lastT
-        + ", unitT="
-        + unitT
-        + "}";
   }
 }

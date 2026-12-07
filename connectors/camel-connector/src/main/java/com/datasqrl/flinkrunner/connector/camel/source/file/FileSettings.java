@@ -16,19 +16,17 @@
 package com.datasqrl.flinkrunner.connector.camel.source.file;
 
 import com.datasqrl.flinkrunner.camel.FileSource;
-import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSettings;
 import java.io.Serializable;
 import java.time.Duration;
-import java.util.Map;
 
 /** Everything a file-mode source needs at runtime. Shipped to the task managers. */
 record FileSettings<OUT, IN, R>(
     FileSource<OUT, IN> source,
-    RecordConverter<OUT, R> converter,
-    Map<String, String> componentOptions,
-    String location,
+    SourceSettings<OUT, R> common,
     PollSettings poll,
+    String location,
     CamelFileSource.Readiness readiness,
     CamelFileSource.Order order,
     CamelFileSource.SnapshotUnit snapshotUnit,
@@ -43,5 +41,13 @@ record FileSettings<OUT, IN, R>(
 
   static boolean isUrl(String location) {
     return location.startsWith("http:") || location.startsWith("https:");
+  }
+
+  /**
+   * Whether a completed unit is everything there is to read, so it replaces the seen-set: a listing
+   * unit holds every file, and a URL has one current version.
+   */
+  boolean unitReplacesSeen() {
+    return snapshotUnit == CamelFileSource.SnapshotUnit.LISTING || isUrl();
   }
 }

@@ -26,8 +26,8 @@ import org.apache.flink.annotation.Internal;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 
 /**
- * Serializes the enumerator state of the cursor and file modes: the splits not yet assigned to a
- * reader, each written with the mode's split serializer and its version.
+ * Serializes the enumerator state of every mode: the splits not yet assigned to a reader, each
+ * written with the mode's split serializer and its version.
  */
 @Internal
 public final class SplitListSerializer<SplitT> implements SimpleVersionedSerializer<List<SplitT>> {

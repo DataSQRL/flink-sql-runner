@@ -19,6 +19,7 @@ import static com.datasqrl.flinkrunner.connector.camel.table.SourceMode.ACK;
 import static com.datasqrl.flinkrunner.connector.camel.table.SourceMode.CURSOR;
 import static com.datasqrl.flinkrunner.connector.camel.table.SourceMode.FILE;
 
+import com.datasqrl.flinkrunner.connector.camel.source.RecordFailureHandler;
 import com.datasqrl.flinkrunner.connector.camel.source.file.CamelFileSource;
 import java.time.Duration;
 import java.util.EnumSet;
@@ -73,22 +74,31 @@ public final class CamelConnectorOptions {
   public static final ConfigOption<Integer> RETRY_MAX_ATTEMPTS =
       ConfigOptions.key("retry.max-attempts")
           .intType()
-          .defaultValue(10)
+          .defaultValue(5)
           .withDescription(
-              "Failed fetches in a row before the job fails. 0 turns retries off: a failed request"
-                  + " then fails the job straight away.");
+              "Failed fetches in a row before the job fails, which leaves a longer outage to"
+                  + " Flink's restart strategy. 0 turns retries off: a failed request then fails"
+                  + " the job straight away.");
 
   public static final ConfigOption<Duration> RETRY_INITIAL_BACKOFF =
       ConfigOptions.key("retry.initial-backoff")
           .durationType()
-          .defaultValue(Duration.ofMinutes(1))
+          .defaultValue(Duration.ofSeconds(1))
           .withDescription("Delay before the first retry; it doubles on every failure.");
 
   public static final ConfigOption<Duration> RETRY_MAX_BACKOFF =
       ConfigOptions.key("retry.max-backoff")
           .durationType()
-          .defaultValue(Duration.ofMinutes(30))
+          .defaultValue(Duration.ofSeconds(30))
           .withDescription("Upper bound of the delay between retries.");
+
+  public static final ConfigOption<RecordFailureHandler> SCAN_RECORD_FAILURE_HANDLER =
+      ConfigOptions.key("scan.record-failure.handler")
+          .enumType(RecordFailureHandler.class)
+          .defaultValue(RecordFailureHandler.LOG)
+          .withDescription(
+              "What happens to a record that map() or the conversion to a row throws on: 'log'"
+                  + " logs and skips it, 'fail' fails the job.");
 
   public static final ConfigOption<Boolean> SCAN_BOUNDED =
       ConfigOptions.key("scan.bounded")
@@ -233,6 +243,7 @@ public final class CamelConnectorOptions {
     modes.put(RETRY_MAX_ATTEMPTS, ALL);
     modes.put(RETRY_INITIAL_BACKOFF, ALL);
     modes.put(RETRY_MAX_BACKOFF, ALL);
+    modes.put(SCAN_RECORD_FAILURE_HANDLER, ALL);
     modes.put(SCAN_BOUNDED, ALL);
     modes.put(POLL_INTERVAL, POLLING);
     modes.put(POLL_CRON, POLLING);

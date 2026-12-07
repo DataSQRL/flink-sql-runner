@@ -16,13 +16,12 @@
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceReader;
 import java.util.List;
-import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.camel.Exchange;
 import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.configuration.Configuration;
-import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
 
 /**
@@ -39,26 +38,30 @@ import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
  * </ul>
  */
 final class AckSourceReader<OUT>
-    extends SingleThreadMultiplexSourceReaderBase<AckRecord<OUT>, OUT, AckSplit, AckSplit> {
+    extends CamelSourceReader<AckRecord<OUT>, OUT, AckSplit, AckSplit> {
 
-  private final CamelRuntime runtime;
   private final PendingAcks pendingAcks;
 
   AckSourceReader(
       Supplier<SplitReader<AckRecord<OUT>, AckSplit>> splitReaderSupplier,
       CamelRuntime runtime,
       PendingAcks pendingAcks,
-      Configuration config,
+      boolean pollWatermarks,
       SourceReaderContext context) {
-    super(splitReaderSupplier, new AckRecordEmitter<>(pendingAcks), config, context);
-    this.runtime = runtime;
+    super(
+        splitReaderSupplier,
+        new AckRecordEmitter<>(pendingAcks, pollWatermarks),
+        runtime,
+        Function.identity(),
+        Function.identity(),
+        context);
     this.pendingAcks = pendingAcks;
   }
 
   @Override
   public List<AckSplit> snapshotState(long checkpointId) {
     pendingAcks.snapshot(checkpointId);
-    runtime.checkpointStarted();
+    runtime().checkpointStarted();
     return super.snapshotState(checkpointId);
   }
 
@@ -67,29 +70,13 @@ final class AckSourceReader<OUT>
     super.notifyCheckpointComplete(checkpointId);
     List<Exchange> done = pendingAcks.complete(checkpointId);
     if (!done.isEmpty()) {
-      runtime.ackAsync(done);
+      runtime().ackAsync(done);
     }
   }
 
   @Override
-  protected void onSplitFinished(Map<String, AckSplit> finishedSplitIds) {}
-
-  @Override
-  protected AckSplit initializedState(AckSplit split) {
-    return split;
-  }
-
-  @Override
-  protected AckSplit toSplitType(String splitId, AckSplit splitState) {
-    return splitState;
-  }
-
-  @Override
-  public void close() throws Exception {
-    try {
-      super.close();
-    } finally {
-      runtime.close();
-    }
+  public void notifyCheckpointAborted(long checkpointId) throws Exception {
+    super.notifyCheckpointAborted(checkpointId);
+    runtime().checkpointAborted();
   }
 }

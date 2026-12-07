@@ -37,13 +37,13 @@ class CursorStartTest {
   public record Unparseable(long value) {}
 
   @Test
-  void parsesNumbers() {
+  void givenNumberText_whenParsing_thenNumber() {
     assertThat(CursorStart.parse("20", Long.class)).isEqualTo(20L);
     assertThat(CursorStart.parse("7", Integer.class)).isEqualTo(7);
   }
 
   @Test
-  void parsesTimes() {
+  void givenTimeText_whenParsing_thenTime() {
     assertThat(CursorStart.parse("2026-11-20T10:15:30Z", Instant.class))
         .isEqualTo(Instant.parse("2026-11-20T10:15:30Z"));
     assertThat(CursorStart.parse("2026-11-20", LocalDate.class))
@@ -53,18 +53,18 @@ class CursorStartTest {
   }
 
   @Test
-  void keepsStrings() {
+  void givenStringPosition_whenParsing_thenTextIsKept() {
     assertThat(CursorStart.parse("abc", String.class)).isEqualTo("abc");
   }
 
   @Test
-  void parsesAPositionWithAStaticParseMethod() {
+  void givenPositionTypeWithStaticParseMethod_whenParsing_thenParseMethodIsUsed() {
     assertThat(CursorStart.parse("2026-11-20T10:15:30Z|42", Stamp.class))
         .isEqualTo(new Stamp(Instant.parse("2026-11-20T10:15:30Z"), "42"));
   }
 
   @Test
-  void rejectsAPositionTypeItCannotParse() {
+  void givenUnparseablePositionType_whenParsing_thenRejected() {
     assertThatThrownBy(() -> CursorStart.parse("1", Unparseable.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("'cursor.start'")
@@ -72,7 +72,7 @@ class CursorStartTest {
   }
 
   @Test
-  void rejectsAMalformedValue() {
+  void givenMalformedValue_whenParsing_thenRejected() {
     assertThatThrownBy(() -> CursorStart.parse("soon", Instant.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("'cursor.start'")

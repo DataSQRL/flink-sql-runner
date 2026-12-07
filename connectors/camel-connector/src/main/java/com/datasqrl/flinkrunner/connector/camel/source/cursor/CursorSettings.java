@@ -16,20 +16,18 @@
 package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 
 import com.datasqrl.flinkrunner.camel.CursorSource;
-import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSettings;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
-import java.util.Map;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.util.InstantiationUtil;
 
 /** Everything a cursor-mode source needs at runtime. Shipped to the task managers. */
 record CursorSettings<OUT, POS, IN, R>(
     CursorSource<OUT, POS, IN> source,
-    RecordConverter<OUT, R> converter,
-    Map<String, String> componentOptions,
+    SourceSettings<OUT, R> common,
     PollSettings poll,
     boolean fullRefresh,
     Duration lookback,

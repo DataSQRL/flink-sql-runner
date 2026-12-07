@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Test;
 class CamelConnectorOptionsTest {
 
   @Test
-  void rejectsAnOptionOfAnotherMode() {
+  void givenOptionOfAnotherMode_whenValidating_thenRejected() {
     assertThatThrownBy(
             () -> CamelConnectorOptions.validateFor(SourceMode.CURSOR, Set.of("file.order"), "a.B"))
         .isInstanceOf(ValidationException.class)
@@ -35,7 +35,7 @@ class CamelConnectorOptionsTest {
   }
 
   @Test
-  void rejectsPollingOptionsForAckSources() {
+  void givenPollingOptionForAckSource_whenValidating_thenRejected() {
     assertThatThrownBy(
             () -> CamelConnectorOptions.validateFor(SourceMode.ACK, Set.of("poll.interval"), "a.B"))
         .isInstanceOf(ValidationException.class)
@@ -44,7 +44,7 @@ class CamelConnectorOptionsTest {
   }
 
   @Test
-  void rejectsCursorStartForFileSources() {
+  void givenCursorStartForFileSource_whenValidating_thenRejected() {
     assertThatThrownBy(
             () -> CamelConnectorOptions.validateFor(SourceMode.FILE, Set.of("cursor.start"), "a.B"))
         .isInstanceOf(ValidationException.class)
@@ -52,7 +52,7 @@ class CamelConnectorOptionsTest {
   }
 
   @Test
-  void rejectsPollCronForAckSources() {
+  void givenPollCronForAckSource_whenValidating_thenRejected() {
     assertThatThrownBy(
             () -> CamelConnectorOptions.validateFor(SourceMode.ACK, Set.of("poll.cron"), "a.B"))
         .isInstanceOf(ValidationException.class)
@@ -60,7 +60,7 @@ class CamelConnectorOptionsTest {
   }
 
   @Test
-  void acceptsSharedAndComponentOptions() {
+  void givenSharedAndComponentOptions_whenValidating_thenAccepted() {
     assertThatCode(
             () ->
                 CamelConnectorOptions.validateFor(

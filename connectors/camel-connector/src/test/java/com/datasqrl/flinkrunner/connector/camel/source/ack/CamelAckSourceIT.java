@@ -15,14 +15,17 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.fail;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
 import com.datasqrl.flinkrunner.camel.Bind;
+import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords;
+import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords.Polled;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordFailureHandler;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -48,6 +51,7 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.CollectionUtil;
+import org.apache.flink.util.ExceptionUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -61,6 +65,9 @@ class CamelAckSourceIT {
   private static final int MAX_PENDING = 5;
   private static final Duration FETCH_AHEAD_GRACE = Duration.ofMillis(500);
   private static final int EMPTY_POLLS = 3;
+  private static final String NO_RESTARTS = "none";
+  private static final Duration QUIET_BEFORE_FIRST_FILE = Duration.ofSeconds(1);
+  private static final Duration BETWEEN_FILES = Duration.ofMillis(170);
   // A timer fires on its own thread once the source has started, which on a busy machine can take
   // longer than a few empty polls.
   private static final int TIMER_EMPTY_POLLS = 25;
@@ -68,20 +75,93 @@ class CamelAckSourceIT {
   @TempDir Path inbox;
 
   @Test
-  void redeliversUntilACheckpointCommits() throws Exception {
+  void givenFilesInInbox_whenRunning_thenRedeliveredUntilACheckpointCommits() throws Exception {
     writeFiles("a", "b", "c", "d", "e");
     Set<String> expected = Set.of("record-a", "record-b", "record-c", "record-d", "record-e");
     // Without checkpoints nothing is safe to acknowledge, so every file stays for redelivery.
-    assertEquals(expected, run(bodies(body -> body), false));
-    assertEquals(Set.of("a.txt", "b.txt", "c.txt", "d.txt", "e.txt"), filesInInbox());
+    assertThat(run(bodies(body -> body), false)).isEqualTo(expected);
+    assertThat(filesInInbox())
+        .containsExactlyInAnyOrder("a.txt", "b.txt", "c.txt", "d.txt", "e.txt");
 
     // The same files are delivered again, and the final checkpoint acknowledges them.
-    assertEquals(expected, run(bodies(body -> body), true));
+    assertThat(run(bodies(body -> body), true)).isEqualTo(expected);
     awaitEmptyInbox();
   }
 
   @Test
-  void acknowledgesDroppedAndFailedRecords() throws Exception {
+  void givenSecondInput_whenReceivingWithWatermarks_thenIdleBetweenPollsAndNoRowIsLate()
+      throws Exception {
+    int files = 6;
+    // A receive waits longer than the second input's watermark trails the wall clock, and the
+    // files arrive at any time within one.
+    Duration fetchTimeout = PolledRecords.CLOCK_LAG.multipliedBy(3);
+    Thread writer =
+        new Thread(
+            () -> {
+              try {
+                Thread.sleep(QUIET_BEFORE_FIRST_FILE.toMillis());
+                for (int i = 0; i < files; i++) {
+                  writeFile("late-" + i + ".txt", "record-" + i);
+                  Thread.sleep(BETWEEN_FILES.toMillis());
+                }
+              } catch (IOException | InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            });
+    writer.setDaemon(true);
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    env.enableCheckpointing(50);
+    writer.start();
+
+    List<Polled> seen =
+        PolledRecords.collectBesideClock(
+            env,
+            CamelAckSource.builder(new BodyAckSource(inboxUri(), body -> body))
+                .fetchTimeout(fetchTimeout)
+                .pollWatermarks(true)
+                .build(),
+            all -> PolledRecords.records(all).size() >= files);
+
+    assertThat(PolledRecords.ticksBeforeFirstRecord(seen))
+        .as("the operator's watermark while the queue was empty")
+        .anyMatch(tick -> tick.watermark() > Long.MIN_VALUE);
+    List<Polled> records = PolledRecords.records(seen);
+    assertThat(records).as("records behind the operator's watermark").noneMatch(Polled::isLate);
+    assertThat(records.stream().map(Polled::timestamp).distinct())
+        .as("polls with records")
+        .hasSizeGreaterThan(1);
+  }
+
+  @Test
+  void givenFailHandler_whenMapThrows_thenJobFailsAndTheMessageStays() throws Exception {
+    writeFiles("fail");
+    CamelAckSource<String> source =
+        CamelAckSource.builder(
+                new BodyAckSource(
+                    inboxUri(),
+                    body -> {
+                      throw new IllegalStateException("cannot map " + body);
+                    }))
+            .fetchTimeout(Duration.ofMillis(200))
+            .recordFailureHandler(RecordFailureHandler.FAIL)
+            .stopAfterEmptyPolls(EMPTY_POLLS)
+            .build();
+
+    Configuration noRestarts = new Configuration();
+    noRestarts.set(RestartStrategyOptions.RESTART_STRATEGY, NO_RESTARTS);
+
+    assertThatThrownBy(() -> run(source, true, noRestarts, stream -> stream))
+        .satisfies(
+            e ->
+                assertThat(ExceptionUtils.findThrowableWithMessage(e, "Failed to map exchange"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
+    assertThat(filesInInbox()).containsExactly("fail.txt");
+  }
+
+  @Test
+  void givenDroppedAndFailedRecords_whenCheckpointing_thenTheyAreAcknowledged() throws Exception {
     writeFiles("keep", "drop", "fail");
     BodyAckSource.Mapping mapping =
         body -> {
@@ -94,12 +174,12 @@ class CamelAckSourceIT {
           return body;
         };
 
-    assertEquals(Set.of("record-keep"), run(bodies(mapping), true));
+    assertThat(run(bodies(mapping), true)).containsExactly("record-keep");
     awaitEmptyInbox();
   }
 
   @Test
-  void converterSeesTheReceivedExchange() throws Exception {
+  void givenConverter_whenConverting_thenItSeesTheReceivedExchange() throws Exception {
     writeFile("a.json", "{}");
     writeFile("b.json", "{}");
 
@@ -113,11 +193,11 @@ class CamelAckSourceIT {
                         .getHeader(Exchange.FILE_NAME_ONLY, String.class)),
             true);
 
-    assertEquals(Set.of("a.json", "b.json"), records);
+    assertThat(records).containsExactlyInAnyOrder("a.json", "b.json");
   }
 
   @Test
-  void acknowledgesRecordsTheConverterFailsOn() throws Exception {
+  void givenFailingConverter_whenCheckpointing_thenItsRecordsAreAcknowledged() throws Exception {
     writeFiles("a", "b");
 
     Set<String> records =
@@ -128,12 +208,12 @@ class CamelAckSourceIT {
                 }),
             true);
 
-    assertEquals(Set.of(), records);
+    assertThat(records).isEmpty();
     awaitEmptyInbox();
   }
 
   @Test
-  void failoverRedeliversRecordsNoCheckpointCovered() throws Exception {
+  void givenFailureBeforeACheckpoint_whenRestarting_thenRecordsAreRedelivered() throws Exception {
     writeFiles("a", "b", "c");
     FAILED_ONCE.set(false);
 
@@ -158,13 +238,13 @@ class CamelAckSourceIT {
                       return value;
                     }));
 
-    assertTrue(FAILED_ONCE.get());
-    assertEquals(Set.of("record-a", "record-b", "record-c"), records);
+    assertThat(FAILED_ONCE.get()).isTrue();
+    assertThat(records).containsExactlyInAnyOrder("record-a", "record-b", "record-c");
     awaitEmptyInbox();
   }
 
   @Test
-  void bindMethodsAreRegisteredBeforeTheEndpointIsCreated() throws Exception {
+  void givenBindMethod_whenCreatingTheEndpoint_thenItIsAlreadyRegistered() throws Exception {
     writeFiles("a", "b", "c");
 
     // Camel's file polling consumer takes one file per poll and, by default, stops listing at the
@@ -178,41 +258,42 @@ class CamelAckSourceIT {
                             + inbox
                             + "?delete=true&delay=10&sorter=#reverse&eagerMaxMessagesPerPoll=false"))));
 
-    assertEquals(List.of("record-c", "record-b", "record-a"), records);
+    assertThat(records).containsExactly("record-c", "record-b", "record-a");
   }
 
   @Test
-  void componentOptionsConfigureTheComponent() throws Exception {
+  void givenComponentOptions_whenRunning_thenTheComponentIsConfigured() throws Exception {
     CamelAckSource<String> source =
         configured(
             CamelAckSource.builder(new TimerCounter())
                 .componentOptions(Map.of("timer.includeMetadata", "true")),
             TIMER_EMPTY_POLLS);
 
-    assertEquals(List.of("1"), runInOrder(source));
+    assertThat(runInOrder(source)).containsExactly("1");
   }
 
   @Test
-  void unknownComponentOptionFailsTheJob() {
+  void givenUnknownComponentOption_whenRunning_thenTheJobFails() {
     CamelAckSource<String> source =
         configured(
             CamelAckSource.builder(new TimerCounter()).componentOptions(Map.of("timer.nope", "1")));
 
-    Exception failure = assertThrows(Exception.class, () -> run(source, false));
+    Throwable failure = catchThrowable(() -> run(source, false));
+    assertThat(failure).isInstanceOf(Exception.class);
 
     Throwable root = failure;
     while (root.getCause() != null) {
       root = root.getCause();
     }
-    assertTrue(root.getMessage().contains("nope"), root.toString());
+    assertThat(root).as(root.toString()).hasMessageContaining("nope");
   }
 
   @Test
-  void maxPendingBoundsWhatCamelFetchesAhead() throws Exception {
+  void givenMaxPending_whenNothingIsAcknowledged_thenCamelFetchAheadIsBounded() throws Exception {
     PushingComponent.PUSHED.set(0);
     CamelAckSource<String> source =
         CamelAckSource.builder(new Pushed())
-            .receiveTimeout(Duration.ofMillis(200))
+            .fetchTimeout(Duration.ofMillis(200))
             .maxPending(MAX_PENDING)
             .build();
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -229,7 +310,9 @@ class CamelAckSourceIT {
       // Besides the received exchanges, one waits in Camel's queue and one in the component's
       // hands.
       int pushed = PushingComponent.PUSHED.get();
-      assertTrue(pushed <= MAX_PENDING + 2, "the component pushed " + pushed + " exchanges");
+      assertThat(pushed)
+          .as("the component pushed " + pushed + " exchanges")
+          .isLessThanOrEqualTo(MAX_PENDING + 2);
     }
   }
 
@@ -296,7 +379,7 @@ class CamelAckSourceIT {
 
   private static CamelAckSource<String> configured(
       CamelAckSource.Builder<String, String> builder, int emptyPolls) {
-    return builder.receiveTimeout(Duration.ofMillis(200)).stopAfterEmptyPolls(emptyPolls).build();
+    return builder.fetchTimeout(Duration.ofMillis(200)).stopAfterEmptyPolls(emptyPolls).build();
   }
 
   private String inboxUri() {
@@ -318,7 +401,7 @@ class CamelAckSourceIT {
       UnaryOperator<DataStream<String>> pipeline)
       throws Exception {
     List<String> records = collect(source, checkpointing, config, pipeline);
-    assertEquals(records.size(), Set.copyOf(records).size(), "duplicates in " + records);
+    assertThat(records).as("duplicates in " + records).doesNotHaveDuplicates();
     return Set.copyOf(records);
   }
 

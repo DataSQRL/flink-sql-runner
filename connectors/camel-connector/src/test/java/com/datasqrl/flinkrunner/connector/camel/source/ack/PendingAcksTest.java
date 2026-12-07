@@ -15,9 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
-import java.util.List;
 import org.apache.camel.CamelContext;
 import org.apache.camel.Exchange;
 import org.apache.camel.impl.DefaultCamelContext;
@@ -29,7 +28,7 @@ class PendingAcksTest {
   private final CamelContext camel = new DefaultCamelContext();
 
   @Test
-  void acknowledgesOnlyWhatCompletedCheckpointsCover() {
+  void givenExchangesAcrossSnapshots_whenCompletingCheckpoint_thenOnlyCoveredAreAcknowledged() {
     PendingAcks acks = new PendingAcks();
     Exchange first = new DefaultExchange(camel);
     Exchange second = new DefaultExchange(camel);
@@ -43,10 +42,10 @@ class PendingAcksTest {
 
     // Checkpoint 1 was aborted; completing 2 covers it too. The third exchange was emitted
     // after the last snapshot and must wait.
-    assertEquals(List.of(first, second), acks.complete(2));
-    assertEquals(List.of(), acks.complete(2));
+    assertThat(acks.complete(2)).containsExactly(first, second);
+    assertThat(acks.complete(2)).isEmpty();
 
     acks.snapshot(3);
-    assertEquals(List.of(third), acks.complete(3));
+    assertThat(acks.complete(3)).containsExactly(third);
   }
 }

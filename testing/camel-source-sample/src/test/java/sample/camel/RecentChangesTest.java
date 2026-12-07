@@ -15,7 +15,7 @@
  */
 package sample.camel;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 import com.datasqrl.flinkrunner.camel.Request;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -35,7 +35,7 @@ class RecentChangesTest {
   private final RecentChanges source = new RecentChanges();
 
   @Test
-  void parsesChangesAndFollowsContinuation() {
+  void givenPageWithContinuation_whenReading_thenChangesParsedAndContinuationFollowed() {
     Exchange response =
         response(
             """
@@ -49,39 +49,38 @@ class RecentChangesTest {
     for (JsonNode record : source.records(response)) {
       changes.add(source.map(record));
     }
-    assertEquals(
-        List.of(
+    assertThat(changes)
+        .containsExactly(
             new Change(Instant.parse("2026-10-29T12:00:00Z"), "Flink", "alice"),
-            new Change(Instant.parse("2026-10-29T12:00:01Z"), "Camel", "bob")),
-        changes);
+            new Change(Instant.parse("2026-10-29T12:00:01Z"), "Camel", "bob"));
 
     Request next = source.next(response).orElseThrow();
     String query = (String) next.headers().get(Exchange.HTTP_QUERY);
-    assertEquals(true, query.contains("rccontinue=20261029120001%7C42"), query);
+    assertThat(query).as(query).contains("rccontinue=20261029120001%7C42");
   }
 
   @Test
-  void lastPageHasNoNext() {
+  void givenLastPage_whenReading_thenNoRecordsAndNoNextRequest() {
     Exchange response = response("{\"query\": {\"recentchanges\": []}}");
-    assertEquals(List.of(), iterate(source.records(response)));
-    assertEquals(true, source.next(response).isEmpty());
+    assertThat(iterate(source.records(response))).isEmpty();
+    assertThat(source.next(response)).isEmpty();
   }
 
   @Test
-  void requestStartsAtPosition() {
+  void givenPosition_whenBuildingRequest_thenQueryStartsAtPosition() {
     String query =
         (String)
             source
                 .request(Instant.parse("2026-10-29T12:00:00Z"))
                 .headers()
                 .get(Exchange.HTTP_QUERY);
-    assertEquals(true, query.contains("rcstart=2026-10-29T12%3A00%3A00Z"), query);
-    assertEquals(true, query.contains("rcdir=newer"), query);
+    assertThat(query).as(query).contains("rcstart=2026-10-29T12%3A00%3A00Z");
+    assertThat(query).as(query).contains("rcdir=newer");
   }
 
   @Test
-  void initialHasWholeSeconds() {
-    assertEquals(0, source.initial().getNano());
+  void givenNewSource_whenReadingInitial_thenWholeSeconds() {
+    assertThat(source.initial().getNano()).isZero();
   }
 
   private static Exchange response(String json) {

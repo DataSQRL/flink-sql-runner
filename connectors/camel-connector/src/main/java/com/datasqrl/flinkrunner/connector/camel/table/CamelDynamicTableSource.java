@@ -29,10 +29,12 @@ import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptio
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.RETRY_INITIAL_BACKOFF;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.RETRY_MAX_ATTEMPTS;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.RETRY_MAX_BACKOFF;
+import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.SCAN_RECORD_FAILURE_HANDLER;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
 import com.datasqrl.flinkrunner.camel.CursorSource;
 import com.datasqrl.flinkrunner.camel.FileSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceBuilder;
 import com.datasqrl.flinkrunner.connector.camel.source.ack.CamelAckSource;
 import com.datasqrl.flinkrunner.connector.camel.source.cursor.CamelCursorSource;
 import com.datasqrl.flinkrunner.connector.camel.source.file.CamelFileSource;
@@ -120,15 +122,8 @@ final class CamelDynamicTableSource
     return switch (source.mode()) {
       case ACK -> {
         CamelAckSource.Builder<Object, RowData> builder =
-            CamelAckSource.builder((AckSource<Object>) instance, converter, type)
-                .componentOptions(componentOptions)
-                .receiveTimeout(options.get(FETCH_TIMEOUT))
-                .maxPending(options.get(ACK_MAX_PENDING))
-                .pollWatermarks(sourceWatermark)
-                .retry(
-                    options.get(RETRY_MAX_ATTEMPTS),
-                    options.get(RETRY_INITIAL_BACKOFF),
-                    options.get(RETRY_MAX_BACKOFF));
+            common(CamelAckSource.builder((AckSource<Object>) instance, converter, type))
+                .maxPending(options.get(ACK_MAX_PENDING));
         if (bounded) {
           builder.stopAfterEmptyPolls(options.get(ACK_EMPTY_POLLS));
         }
@@ -155,17 +150,20 @@ final class CamelDynamicTableSource
     };
   }
 
-  private <B extends PollingSourceBuilder<B>> B polling(B builder) {
-    builder
+  private <B extends CamelSourceBuilder<Object, RowData, B>> B common(B builder) {
+    return builder
         .componentOptions(componentOptions)
         .fetchTimeout(options.get(FETCH_TIMEOUT))
-        .pollSchedule(pollSchedule)
-        .bounded(bounded)
         .pollWatermarks(sourceWatermark)
         .retry(
             options.get(RETRY_MAX_ATTEMPTS),
             options.get(RETRY_INITIAL_BACKOFF),
-            options.get(RETRY_MAX_BACKOFF));
+            options.get(RETRY_MAX_BACKOFF))
+        .recordFailureHandler(options.get(SCAN_RECORD_FAILURE_HANDLER));
+  }
+
+  private <B extends PollingSourceBuilder<Object, RowData, B>> B polling(B builder) {
+    common(builder).pollSchedule(pollSchedule).bounded(bounded);
     options.getOptional(RATE_LIMIT).ifPresent(builder::rateLimit);
     return builder;
   }

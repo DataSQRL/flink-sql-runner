@@ -15,28 +15,25 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.polling;
 
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceBuilder;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
 import java.time.Duration;
-import java.util.Map;
 import java.util.Objects;
+import org.apache.flink.annotation.Internal;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 
 /** Options that the cursor and file mode builders share. */
-public abstract class PollingSourceBuilder<B extends PollingSourceBuilder<B>> {
+@Internal
+public abstract class PollingSourceBuilder<OUT, R, B extends PollingSourceBuilder<OUT, R, B>>
+    extends CamelSourceBuilder<OUT, R, B> {
 
   private PollSchedule pollSchedule = PollSchedule.every(Duration.ofMinutes(5));
-  private Duration fetchTimeout = Duration.ofSeconds(1);
   private boolean bounded;
-  private boolean pollWatermarks;
   private int rateLimitPerMinute;
-  private int retryMaxAttempts;
-  private Duration retryInitialBackoff = Duration.ofMinutes(1);
-  private Duration retryMaxBackoff = Duration.ofMinutes(30);
-  private Map<String, String> componentOptions = Map.of();
 
-  protected PollingSourceBuilder() {}
-
-  @SuppressWarnings("unchecked")
-  private B self() {
-    return (B) this;
+  protected PollingSourceBuilder(
+      RecordConverter<OUT, R> converter, TypeInformation<R> producedType) {
+    super(converter, producedType);
   }
 
   /** Time between polls once a poll is complete. Defaults to 5 minutes. */
@@ -54,29 +51,11 @@ public abstract class PollingSourceBuilder<B extends PollingSourceBuilder<B>> {
   }
 
   /**
-   * How long one Camel receive waits for an exchange, and how long the fetcher waits at most
-   * between checks while idle or backing off. Defaults to 1s.
-   */
-  public B fetchTimeout(Duration fetchTimeout) {
-    this.fetchTimeout = fetchTimeout;
-    return self();
-  }
-
-  /**
    * Makes the source bounded: it finishes after one complete poll, ignoring the poll interval. By
    * default the source is unbounded.
    */
   public B bounded(boolean bounded) {
     this.bounded = bounded;
-    return self();
-  }
-
-  /**
-   * Emits a watermark at a unit's timestamp once the unit completes with new rows, then marks the
-   * source idle until the next unit. Off by default.
-   */
-  public B pollWatermarks(boolean pollWatermarks) {
-    this.pollWatermarks = pollWatermarks;
     return self();
   }
 
@@ -86,55 +65,10 @@ public abstract class PollingSourceBuilder<B extends PollingSourceBuilder<B>> {
     return self();
   }
 
-  /**
-   * Retries failed fetches with exponential backoff from {@code initialBackoff} up to {@code
-   * maxBackoff}, and fails the job after {@code maxAttempts} failures in a row. Off by default: a
-   * failed request then fails the job straight away, and a failed Camel poll is logged by Camel and
-   * polled again.
-   */
-  public B retry(int maxAttempts, Duration initialBackoff, Duration maxBackoff) {
-    this.retryMaxAttempts = maxAttempts;
-    this.retryInitialBackoff = initialBackoff;
-    this.retryMaxBackoff = maxBackoff;
-    return self();
-  }
-
-  /**
-   * Camel component options, keyed {@code <component>.<option>} such as {@code
-   * salesforce.clientId}. The component name ends at the first dot. An unknown option fails the
-   * reader.
-   */
-  public B componentOptions(Map<String, String> componentOptions) {
-    this.componentOptions = Map.copyOf(componentOptions);
-    return self();
-  }
-
-  protected Map<String, String> componentOptions() {
-    return componentOptions;
-  }
-
   protected PollSettings pollSettings() {
-    requirePositive(fetchTimeout, "fetchTimeout");
     if (rateLimitPerMinute < 0) {
       throw new IllegalArgumentException("rateLimit must not be negative");
     }
-    if (retryMaxAttempts < 0) {
-      throw new IllegalArgumentException("retry maxAttempts must not be negative");
-    }
-    return new PollSettings(
-        pollSchedule,
-        fetchTimeout,
-        bounded,
-        pollWatermarks,
-        rateLimitPerMinute,
-        retryMaxAttempts,
-        retryInitialBackoff,
-        retryMaxBackoff);
-  }
-
-  private static void requirePositive(Duration duration, String name) {
-    if (duration == null || duration.isNegative() || duration.isZero()) {
-      throw new IllegalArgumentException(name + " must be positive, got " + duration);
-    }
+    return new PollSettings(pollSchedule, bounded, rateLimitPerMinute);
   }
 }

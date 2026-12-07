@@ -15,9 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.datasqrl.flinkrunner.camel.CursorSource;
 import com.datasqrl.flinkrunner.camel.Request;
@@ -25,12 +24,12 @@ import com.datasqrl.flinkrunner.connector.camel.source.FailOnceAfterCheckpoint;
 import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords;
 import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords.Polled;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordFailureHandler;
 import com.datasqrl.flinkrunner.connector.camel.source.TestHttpServer;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -74,21 +73,23 @@ class CamelCursorSourceIT {
   }
 
   @Test
-  void followsPagesAndRequestsAgainUntilCaughtUp() throws Exception {
+  void givenPagedApi_whenRunningBounded_thenFollowsPagesAndRequestsUntilCaughtUp()
+      throws Exception {
     addRows(1, 10, 2, 10, 3, 10, 4, 20, 5, 30);
     startApi();
 
     List<Polled> polled = run(builder().bounded(true));
 
-    assertEquals(Set.of("1", "2", "3", "4", "5"), ids(polled));
-    assertEquals(1, timestamps(polled).size(), "one poll, one timestamp: " + polled);
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2", "3", "4", "5");
+    assertThat(timestamps(polled)).as("one poll, one timestamp: " + polled).hasSize(1);
     // The last page moved the cursor to 30, so the source asked again from there, got row 5
     // back without progress, and stopped.
-    assertEquals(List.of("since=0", "since=0&page=1", "since=0&page=2", "since=30"), queries());
+    assertThat(queries())
+        .containsExactly("since=0", "since=0&page=1", "since=0&page=2", "since=30");
   }
 
   @Test
-  void converterSeesThePollTimestamp() throws Exception {
+  void givenConverter_whenPolling_thenItSeesThePollTimestamp() throws Exception {
     addRows(1, 10, 2, 20, 3, 30);
     startApi();
 
@@ -102,14 +103,14 @@ class CamelCursorSourceIT {
                 .bounded(true));
 
     // The request after the last page re-reads the boundary row 3.
-    assertEquals(4, polled.size(), "" + polled);
+    assertThat(polled).as("" + polled).hasSize(4);
     for (Polled record : polled) {
-      assertEquals(String.valueOf(record.timestamp()), record.value());
+      assertThat(record.value()).isEqualTo(String.valueOf(record.timestamp()));
     }
   }
 
   @Test
-  void responseBodyCanBeReadByBothRecordsAndNext() throws Exception {
+  void givenBodyReadByRecordsAndNext_whenPolling_thenBothCanReadIt() throws Exception {
     addRows(1, 10, 2, 10, 3, 10);
     startApi();
 
@@ -119,11 +120,11 @@ class CamelCursorSourceIT {
                 .fetchTimeout(Duration.ofMillis(100))
                 .bounded(true));
 
-    assertEquals(Set.of("1", "2", "3"), ids(polled));
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2", "3");
   }
 
   @Test
-  void watermarksFollowEachCompletedPoll() throws Exception {
+  void givenPollWatermarks_whenPolling_thenWatermarksFollowEachCompletedPoll() throws Exception {
     addRows(1, 10, 2, 20);
     startApi();
     rowsAddedLater(3, 30);
@@ -133,26 +134,92 @@ class CamelCursorSourceIT {
             builder().pollInterval(Duration.ofMillis(100)).pollWatermarks(true),
             seen -> ids(seen).contains("3"));
 
-    long firstPoll = polled.get(0).timestamp();
     long previousT = Long.MIN_VALUE;
     Set<Long> completedPolls = new TreeSet<>();
     for (Polled record : polled) {
-      assertTrue(record.timestamp() >= previousT, "timestamps go backwards: " + polled);
+      assertThat(record.timestamp())
+          .as("timestamps go backwards: %s", polled)
+          .isGreaterThanOrEqualTo(previousT);
       if (record.timestamp() > previousT && previousT != Long.MIN_VALUE) {
         completedPolls.add(previousT);
       }
-      // Every record precedes its own poll's watermark and follows the previous poll's.
-      assertTrue(record.watermark() < record.timestamp(), "late record " + record);
-      assertTrue(
-          record.timestamp() == firstPoll || completedPolls.contains(record.watermark()),
-          "watermark " + record.watermark() + " is not a completed poll: " + polled);
+      // A poll starts with a watermark just below its timestamp, which is past every poll before
+      // it, and its own watermark only follows its last record.
+      assertThat(record.watermark())
+          .as("%s of %s", record, polled)
+          .isEqualTo(record.timestamp() - 1);
       previousT = record.timestamp();
     }
-    assertTrue(completedPolls.size() >= 1, "only one poll: " + polled);
+    assertThat(completedPolls).as("only one poll: " + polled).hasSizeGreaterThanOrEqualTo(1);
   }
 
   @Test
-  void restoreRerequestsFromTheCheckpointedPositionWithTheSamePollTimestamp() throws Exception {
+  void givenSecondInput_whenPollingWithWatermarks_thenIdleBetweenPollsAndNoRowIsLate()
+      throws Exception {
+    // The API takes longer to answer than the second input's watermark trails the wall clock.
+    delayMs = 3 * PolledRecords.CLOCK_LAG.toMillis();
+    startApi();
+    rowsAddedAfterRequests(2, 1, 10);
+    rowsAddedAfterRequests(5, 2, 20);
+
+    List<Polled> seen =
+        PolledRecords.collectBesideClock(
+            env(new Configuration()),
+            builder().pollInterval(Duration.ofMillis(200)).pollWatermarks(true).build(),
+            all -> ids(PolledRecords.records(all)).contains("2"));
+
+    assertThat(PolledRecords.ticksBeforeFirstRecord(seen))
+        .as("the operator's watermark while the source had nothing to read")
+        .anyMatch(tick -> tick.watermark() > Long.MIN_VALUE);
+    List<Polled> records = PolledRecords.records(seen);
+    assertThat(records).as("records behind the operator's watermark").noneMatch(Polled::isLate);
+    assertThat(timestamps(records)).as("polls with records").hasSizeGreaterThan(1);
+  }
+
+  @Test
+  void givenFullPageThatMapDrops_whenPolling_thenFailsInsteadOfRequestingItForever()
+      throws Exception {
+    addRows(1, 10, 2, 20, 3, 30);
+    startApi();
+
+    assertThatThrownBy(
+            () ->
+                run(
+                    CamelCursorSource.builder(new DroppingLimitedCursor(api.url("/rows")))
+                        .fetchTimeout(Duration.ofMillis(100))
+                        .bounded(true)))
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(
+                            e, "as many as its limit of 2 allows, and none of them moved"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
+    assertThat(queries()).containsExactly("since=0");
+  }
+
+  @Test
+  void givenFailHandler_whenMapThrows_thenJobFailsWithTheRecord() throws Exception {
+    addRows(1, 10);
+    startApi();
+
+    assertThatThrownBy(
+            () ->
+                run(
+                    CamelCursorSource.builder(new FailingCursor(api.url("/rows")))
+                        .fetchTimeout(Duration.ofMillis(100))
+                        .recordFailureHandler(RecordFailureHandler.FAIL)
+                        .bounded(true)))
+        .satisfies(
+            e ->
+                assertThat(ExceptionUtils.findThrowableWithMessage(e, "Failed to map record 1,10"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
+  }
+
+  @Test
+  void givenCheckpointedPosition_whenRestoring_thenRerequestsFromItWithTheSamePollTimestamp()
+      throws Exception {
     for (int i = 1; i <= 10; i++) {
       addRows(i, i);
     }
@@ -169,22 +236,19 @@ class CamelCursorSourceIT {
             stream -> stream.map(new FailOnceAfterCheckpoint<>(4)),
             seen -> false);
 
-    assertTrue(FailOnceAfterCheckpoint.failed());
-    assertEquals(
-        Arrays.stream(new String[] {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})
-            .collect(Collectors.toSet()),
-        ids(polled));
-    assertEquals(1, timestamps(polled).size(), "the resumed poll kept its timestamp: " + polled);
+    assertThat(FailOnceAfterCheckpoint.failed()).isTrue();
+    assertThat(ids(polled))
+        .containsExactlyInAnyOrder("1", "2", "3", "4", "5", "6", "7", "8", "9", "10");
+    assertThat(timestamps(polled)).as("the resumed poll kept its timestamp: " + polled).hasSize(1);
     List<String> queries = queries();
-    assertEquals(
-        1, queries.stream().filter("since=0"::equals).count(), "restarted from 0: " + queries);
-    assertTrue(
-        queries.stream().anyMatch(q -> q.matches("since=[1-9]")),
-        "no request from a checkpointed position: " + queries);
+    assertThat(queries).as("restarted from 0: " + queries).containsOnlyOnce("since=0");
+    assertThat(queries)
+        .as("no request from a checkpointed position: " + queries)
+        .anyMatch(q -> q.matches("since=[1-9]"));
   }
 
   @Test
-  void fullRefreshReadsEverythingOnEveryPoll() throws Exception {
+  void givenFullRefresh_whenPolling_thenEveryPollReadsEverything() throws Exception {
     addRows(1, 10, 2, 20, 3, 30);
     startApi();
 
@@ -201,30 +265,35 @@ class CamelCursorSourceIT {
           .add(record.value().split(",")[0]);
       watermarkByPoll.merge(record.watermark(), 1L, Long::sum);
     }
-    assertEquals(3, byPoll.size(), "polls: " + byPoll);
-    byPoll.values().forEach(ids -> assertEquals(Set.of("1", "2", "3"), ids));
+    assertThat(byPoll).as("polls: " + byPoll).hasSize(3);
+    byPoll.values().forEach(ids -> assertThat(ids).containsExactlyInAnyOrder("1", "2", "3"));
     List<Long> polls = new ArrayList<>(byPoll.keySet());
     for (Polled record : polled.subList(3, 9)) {
       // The previous snapshot is complete before any row of the next one arrives.
-      assertEquals(polls.get(polls.indexOf(record.timestamp()) - 1), record.watermark());
+      assertThat(record.watermark())
+          .isBetween(polls.get(polls.indexOf(record.timestamp()) - 1), record.timestamp() - 1);
     }
-    assertTrue(queries().stream().allMatch(q -> q.startsWith("since=0")), "" + queries());
+    assertThat(queries()).as("" + queries()).allMatch(q -> q.startsWith("since=0"));
   }
 
   @Test
-  void failsWhenRecordsAreNotInPositionOrder() throws Exception {
+  void givenRecordsOutOfPositionOrder_whenPolling_thenFails() throws Exception {
     addRows(1, 20, 2, 10);
     sorted = false;
     startApi();
 
-    Exception e = assertThrows(Exception.class, () -> run(builder().bounded(true)));
-    assertTrue(
-        ExceptionUtils.findThrowableWithMessage(e, "went backwards from 20 to 10").isPresent(),
-        ExceptionUtils.stringifyException(e));
+    assertThatThrownBy(() -> run(builder().bounded(true)))
+        .isInstanceOf(Exception.class)
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(e, "went backwards from 20 to 10"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
   }
 
   @Test
-  void lookbackReadsRowsThatAnotherWriterCommittedLate() throws Exception {
+  void givenLookback_whenAnotherWriterCommitsLate_thenItsRowsAreRead() throws Exception {
     addRows(1, 10, 3, 30);
     startApi();
     // A slower writer commits row 2 after row 3 was read, so the position is already past it.
@@ -235,36 +304,37 @@ class CamelCursorSourceIT {
             builder().lookback(Duration.ofMillis(15)).pollInterval(Duration.ofMillis(100)),
             seen -> ids(seen).contains("2"));
 
-    assertEquals(Set.of("1", "2", "3"), ids(polled));
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2", "3");
     // Every request starts 15 before the position, and re-reading row 3 doesn't count as
     // progress: no request starts at the position itself.
-    assertTrue(queries().stream().noneMatch("since=30"::equals), "" + queries());
+    assertThat(queries()).as("" + queries()).doesNotContain("since=30");
   }
 
   @Test
-  void lookbackNeedsAPositionThatCanRewind() {
+  void givenPositionThatCannotRewind_whenBuildingWithLookback_thenRejected() {
     Duration window = Duration.ofSeconds(1);
     Instant position = Instant.parse("2026-10-26T05:00:00Z");
-    assertEquals(position.minus(window), new Unused<>(position).rewind(position, window));
+    assertThat(new Unused<>(position).rewind(position, window)).isEqualTo(position.minus(window));
 
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            CamelCursorSource.builder(new Unused<>(5L), RecordConverter.identity(), Types.STRING)
-                .positionType(Types.LONG)
-                .lookback(window)
-                .build());
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            CamelCursorSource.builder(new RowsCursor("http://localhost/rows"))
-                .fullRefresh(true)
-                .lookback(window)
-                .build());
+    assertThatThrownBy(
+            () ->
+                CamelCursorSource.builder(
+                        new Unused<>(5L), RecordConverter.identity(), Types.STRING)
+                    .positionType(Types.LONG)
+                    .lookback(window)
+                    .build())
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(
+            () ->
+                CamelCursorSource.builder(new RowsCursor("http://localhost/rows"))
+                    .fullRefresh(true)
+                    .lookback(window)
+                    .build())
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
-  void retriesFailedRequestsWithBackoff() throws Exception {
+  void givenRetries_whenRequestsFail_thenRetriedWithBackoff() throws Exception {
     addRows(1, 10, 2, 20);
     failNext.set(2);
     startApi();
@@ -272,38 +342,42 @@ class CamelCursorSourceIT {
     List<Polled> polled =
         run(builder().bounded(true).retry(3, Duration.ofMillis(10), Duration.ofMillis(20)));
 
-    assertEquals(Set.of("1", "2"), ids(polled));
-    assertEquals(0, failNext.get());
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2");
+    assertThat(failNext.get()).isZero();
   }
 
   @Test
-  void failsTheJobOnARequestErrorWithoutRetries() throws Exception {
+  void givenNoRetries_whenARequestFails_thenTheJobFails() throws Exception {
     addRows(1, 10);
     failNext.set(1);
     startApi();
 
-    Exception e = assertThrows(Exception.class, () -> run(builder().bounded(true)));
-    assertTrue(
-        ExceptionUtils.findThrowableWithMessage(e, "Request to http://localhost").isPresent(),
-        ExceptionUtils.stringifyException(e));
+    assertThatThrownBy(() -> run(builder().bounded(true)))
+        .isInstanceOf(Exception.class)
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(e, "Request to http://localhost"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
   }
 
   @Test
-  void splitSerializerRoundTripsTypedPositions() throws Exception {
+  void givenTypedPositions_whenSerializingSplits_thenTheyRoundTrip() throws Exception {
     TypeSerializer<Instant> instants = Types.INSTANT.createSerializer(new SerializerConfigImpl());
     CursorSplitSerializer<Instant> serializer = new CursorSplitSerializer<>(instants);
     CursorSplit<Instant> split =
         new CursorSplit<>("camel-0", Instant.parse("2026-10-26T05:00:00Z"), 1000L, 2000L);
-    assertEquals(split, serializer.deserialize(1, serializer.serialize(split)));
+    assertThat(serializer.deserialize(1, serializer.serialize(split))).isEqualTo(split);
 
     CursorSplit<Instant> fresh = CursorSplit.initial();
-    assertEquals(fresh, serializer.deserialize(1, serializer.serialize(fresh)));
+    assertThat(serializer.deserialize(1, serializer.serialize(fresh))).isEqualTo(fresh);
 
     // A position written as a Long can't be read back as an Instant.
     CursorSplitSerializer<Long> longs =
         new CursorSplitSerializer<>(Types.LONG.createSerializer(new SerializerConfigImpl()));
     byte[] asLong = longs.serialize(new CursorSplit<>("camel-0", 5L, 1L, PollClock.NONE));
-    assertThrows(Exception.class, () -> serializer.deserialize(1, asLong));
+    assertThatThrownBy(() -> serializer.deserialize(1, asLong)).isInstanceOf(Exception.class);
   }
 
   // --- fixtures
@@ -367,6 +441,44 @@ class CamelCursorSourceIT {
     public Optional<Request> next(Exchange response) {
       String body = response.getMessage().getBody(String.class);
       return body == null || body.isEmpty() ? Optional.empty() : super.next(response);
+    }
+  }
+
+  /** Caps every response at one page with a LIMIT, never pages, and drops every record. */
+  static final class DroppingLimitedCursor extends RowsCursor {
+
+    private static final int PAGE_SIZE = 2;
+
+    DroppingLimitedCursor(String url) {
+      super(url);
+    }
+
+    @Override
+    public Request request(Long since) {
+      return super.request(since).limit(PAGE_SIZE);
+    }
+
+    @Override
+    public Optional<Request> next(Exchange response) {
+      return Optional.empty();
+    }
+
+    @Override
+    public String map(String line) {
+      return null;
+    }
+  }
+
+  /** Fails on every record. */
+  static final class FailingCursor extends RowsCursor {
+
+    FailingCursor(String url) {
+      super(url);
+    }
+
+    @Override
+    public String map(String line) {
+      throw new IllegalStateException("cannot map " + line);
     }
   }
 
@@ -451,10 +563,14 @@ class CamelCursorSourceIT {
 
   /** Adds the rows once the API has answered a few requests. */
   private void rowsAddedLater(long... idTs) {
+    rowsAddedAfterRequests(3, idTs);
+  }
+
+  private void rowsAddedAfterRequests(int requests, long... idTs) {
     Thread adder =
         new Thread(
             () -> {
-              while (api.requests().size() < 3) {
+              while (api.requests().size() < requests) {
                 sleep(10);
               }
               addRows(idTs);

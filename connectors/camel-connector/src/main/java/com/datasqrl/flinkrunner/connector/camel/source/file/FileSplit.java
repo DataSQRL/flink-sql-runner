@@ -17,94 +17,44 @@ package com.datasqrl.flinkrunner.connector.camel.source.file;
 
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import org.apache.flink.api.connector.source.SourceSplit;
 
 /**
  * The single split of a file-mode source: the seen-set of file versions already read, plus what a
  * restore needs to re-read a half-emitted unit with the same timestamp.
  *
- * <p>The seen-set maps a file version ({@code path@mtime@size}, or {@code url@sha256:...}) to the
- * last time a listing contained it. With snapshot unit {@code listing} it holds the versions of the
- * last completed listing.
+ * @param seen a file version ({@code path@mtime@size}, or {@code url@sha256:...}) mapped to the
+ *     last time a listing contained it, see {@link SeenSet}
+ * @param lastT the timestamp of the last completed unit, or {@link PollClock#NONE}
+ * @param unitT the timestamp of the unit in progress, or {@link PollClock#NONE}
+ * @param unitKey the version being read, for snapshot unit {@code file}; otherwise {@code null}
+ * @param lastUnitRows the rows of the last completed unit, or {@link #NO_UNIT_ROWS}
  */
-public final class FileSplit implements SourceSplit {
+public record FileSplit(
+    String splitId,
+    Map<String, Long> seen,
+    long lastT,
+    long unitT,
+    String unitKey,
+    long lastUnitRows)
+    implements SourceSplit {
 
-  private final String splitId;
-  private final Map<String, Long> seen;
-  private final long lastT;
-  private final long unitT;
-  private final String unitKey;
-  private final long lastUnitRows;
+  /** {@link #lastUnitRows} before any unit has completed. */
+  static final long NO_UNIT_ROWS = -1;
 
-  /**
-   * @param lastT the timestamp of the last completed unit, or {@link PollClock#NONE}
-   * @param unitT the timestamp of the unit in progress, or {@link PollClock#NONE}
-   * @param unitKey the version being read, for snapshot unit {@code file}; otherwise {@code null}
-   * @param lastUnitRows the rows of the last completed unit, or -1
-   */
-  FileSplit(
-      String splitId,
-      Map<String, Long> seen,
-      long lastT,
-      long unitT,
-      String unitKey,
-      long lastUnitRows) {
-    this.splitId = splitId;
-    this.seen = Collections.unmodifiableMap(new HashMap<>(seen));
-    this.lastT = lastT;
-    this.unitT = unitT;
-    this.unitKey = unitKey;
-    this.lastUnitRows = lastUnitRows;
+  public FileSplit {
+    seen = Map.copyOf(seen);
   }
 
   static FileSplit initial() {
     return new FileSplit(
-        CamelSplitEnumerator.SPLIT_ID, Map.of(), PollClock.NONE, PollClock.NONE, null, -1);
-  }
-
-  @Override
-  public String splitId() {
-    return splitId;
-  }
-
-  Map<String, Long> seen() {
-    return seen;
-  }
-
-  long lastT() {
-    return lastT;
-  }
-
-  long unitT() {
-    return unitT;
-  }
-
-  String unitKey() {
-    return unitKey;
-  }
-
-  long lastUnitRows() {
-    return lastUnitRows;
-  }
-
-  @Override
-  public boolean equals(Object o) {
-    return o instanceof FileSplit other
-        && splitId.equals(other.splitId)
-        && seen.equals(other.seen)
-        && lastT == other.lastT
-        && unitT == other.unitT
-        && Objects.equals(unitKey, other.unitKey)
-        && lastUnitRows == other.lastUnitRows;
-  }
-
-  @Override
-  public int hashCode() {
-    return Objects.hash(splitId, seen, lastT, unitT, unitKey, lastUnitRows);
+        CamelSplitEnumerator.SPLIT_ID,
+        Map.of(),
+        PollClock.NONE,
+        PollClock.NONE,
+        null,
+        NO_UNIT_ROWS);
   }
 
   @Override

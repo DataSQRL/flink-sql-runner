@@ -17,8 +17,9 @@ package com.datasqrl.flinkrunner.connector.camel.source.cursor;
 
 /**
  * What the cursor fetcher hands to the emitter: a mapped record with the split's position after it,
- * or the start or end of a poll. Every record of one poll carries the poll's timestamp. A record's
- * value is {@code null} when the converter failed on it; its position still counts.
+ * or the start or end of a poll, which every poll has. Every record of one poll carries the poll's
+ * timestamp. A record's value is {@code null} when the converter failed on it; its position still
+ * counts.
  */
 record CursorRecord<OUT, POS>(Kind kind, OUT value, POS position, long timestamp) {
 

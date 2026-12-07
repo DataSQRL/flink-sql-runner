@@ -32,7 +32,7 @@ class CursorSourceTest {
   private final CursorSource<String, Long, String> longSource = new LongSource();
 
   @Test
-  void defaultRecordsSplitsIterableArrayAndSingleBodies() {
+  void givenIterableArrayOrSingleBody_whenReadingDefaultRecords_thenBodyIsSplit() {
     assertThat(source.records(exchangeWithBody(List.of("a", "b")))).containsExactly("a", "b");
     assertThat(source.records(exchangeWithBody(new String[] {"a"}))).containsExactly("a");
     assertThat(source.records(exchangeWithBody("a"))).containsExactly("a");
@@ -40,13 +40,13 @@ class CursorSourceTest {
   }
 
   @Test
-  void defaultRewindSubtractsFromTemporalPositions() {
+  void givenTemporalPosition_whenRewindingByDefault_thenDurationIsSubtracted() {
     assertThat(source.rewind(Instant.parse("2026-01-01T00:10:00Z"), Duration.ofMinutes(10)))
         .isEqualTo(Instant.parse("2026-01-01T00:00:00Z"));
   }
 
   @Test
-  void defaultRewindRejectsOtherPositions() {
+  void givenNonTemporalPosition_whenRewindingByDefault_thenRejected() {
     assertThatThrownBy(() -> longSource.rewind(5L, Duration.ofMinutes(1)))
         .isInstanceOf(UnsupportedOperationException.class);
   }

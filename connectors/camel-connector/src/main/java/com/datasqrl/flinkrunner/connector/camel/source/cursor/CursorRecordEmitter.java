@@ -27,7 +27,6 @@ final class CursorRecordEmitter<OUT, POS>
     implements RecordEmitter<CursorRecord<OUT, POS>, OUT, CursorSplitState<POS>> {
 
   private final UnitWatermarks watermarks;
-  private boolean rowsInUnit;
 
   CursorRecordEmitter(boolean pollWatermarks) {
     this.watermarks = new UnitWatermarks(pollWatermarks);
@@ -38,23 +37,22 @@ final class CursorRecordEmitter<OUT, POS>
       CursorRecord<OUT, POS> record, SourceOutput<OUT> output, CursorSplitState<POS> state) {
     switch (record.kind()) {
       case UNIT_START -> {
-        // A poll resumed after a restore already emitted rows at this timestamp.
-        rowsInUnit = state.unitT() == record.timestamp();
+        watermarks.pollStarted(output, record.timestamp());
+        // A poll resumed after a restore may already have emitted rows at this timestamp.
+        watermarks.unitStarted(state.unitT() == record.timestamp());
         state.unitStarted(record.timestamp());
       }
       case RECORD -> {
         // A record the converter dropped or failed on still moves the position past it.
         if (record.value() != null) {
-          watermarks.beforeRecord(output);
-          output.collect(record.value(), record.timestamp());
-          rowsInUnit = true;
+          watermarks.collect(output, record.value(), record.timestamp());
         }
         state.emitted(record.position());
       }
       case UNIT_END -> {
         state.unitCompleted(record.timestamp());
-        watermarks.unitComplete(output, record.timestamp(), rowsInUnit);
-        rowsInUnit = false;
+        watermarks.unitCompleted(output, record.timestamp());
+        watermarks.pollCompleted(output);
       }
     }
   }

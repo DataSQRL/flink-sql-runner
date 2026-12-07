@@ -18,7 +18,7 @@ package com.datasqrl.flinkrunner.connector.camel.source.polling;
 import org.apache.flink.annotation.Internal;
 
 /**
- * Assigns the timestamp T of each poll or snapshot unit: {@code max(now, lastT + 1ms)}. Seeded from
+ * Assigns the timestamp T of each poll or snapshot unit: {@code max(now, lastT + 2ms)}. Seeded from
  * split state, so T stays monotonic across a failover to a TaskManager with a slower clock.
  */
 @Internal
@@ -27,20 +27,28 @@ public final class PollClock {
   /** No timestamp: no unit has completed yet, or none is in progress. */
   public static final long NONE = Long.MIN_VALUE;
 
+  // A poll starts with a watermark at T - 1, which Flink only passes on when it is above the
+  // watermark T' that completed the unit before. So T - 1 > T'.
+  private static final long MIN_STEP_MS = 2;
+
   private long lastT;
 
-  public PollClock(long lastT) {
-    this.lastT = lastT;
+  /** A clock for a source without state: every timestamp is the wall-clock time or later. */
+  public PollClock() {
+    this(NONE, NONE);
+  }
+
+  /**
+   * @param lastT the timestamp of the last completed unit, or {@link #NONE}
+   * @param unitT the timestamp of the unit that was in progress, or {@link #NONE}
+   */
+  public PollClock(long lastT, long unitT) {
+    this.lastT = Math.max(lastT, unitT);
   }
 
   /** The timestamp of a new unit. */
   public long next() {
-    lastT = Math.max(System.currentTimeMillis(), lastT + 1);
+    lastT = Math.max(System.currentTimeMillis(), lastT + MIN_STEP_MS);
     return lastT;
-  }
-
-  /** Accounts for a unit that reuses an earlier timestamp, such as one resumed after a restore. */
-  public void observe(long t) {
-    lastT = Math.max(lastT, t);
   }
 }

@@ -16,7 +16,6 @@
 package com.datasqrl.flinkrunner.connector.camel.table;
 
 import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.List;
@@ -70,21 +69,16 @@ record UserSource(Object instance, SourceMode mode, Class<?> recordClass) {
 
   private static Class<?> recordClass(Class<?> sourceClass, SourceMode mode) {
     Type output = TypeExtractor.getParameterType(mode.contract(), sourceClass, 0);
-    Class<?> outputClass =
-        output instanceof Class<?> plain
-            ? plain
-            : output instanceof ParameterizedType parameterized
-                ? (Class<?>) parameterized.getRawType()
-                : null;
-    if (outputClass == null || !outputClass.isRecord()) {
-      throw new ValidationException(
-          "The output type "
-              + output.getTypeName()
-              + " of Camel source class '"
-              + sourceClass.getName()
-              + "' must be a record, whose components become the table's columns");
-    }
-    return outputClass;
+    return JavaTypes.rawClass(output)
+        .filter(Class::isRecord)
+        .orElseThrow(
+            () ->
+                new ValidationException(
+                    "The output type "
+                        + output.getTypeName()
+                        + " of Camel source class '"
+                        + sourceClass.getName()
+                        + "' must be a record, whose components become the table's columns"));
   }
 
   private static Object instantiate(Class<?> sourceClass) {

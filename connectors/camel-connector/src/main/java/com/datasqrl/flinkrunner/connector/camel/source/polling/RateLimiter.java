@@ -15,36 +15,43 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.polling;
 
+import com.datasqrl.flinkrunner.connector.camel.source.FetcherSleep;
 import org.apache.flink.annotation.Internal;
 
 /** Spaces out Camel calls to at most a given number per minute. Used on the fetcher thread only. */
 @Internal
 public final class RateLimiter {
 
+  private static final long MILLIS_PER_MINUTE = 60_000;
+  private static final long NEVER_CALLED = Long.MIN_VALUE;
+
   private final long minIntervalMs;
-  private long lastCallAt = Long.MIN_VALUE;
+  private long lastCallAt = NEVER_CALLED;
 
   /**
    * @param perMinute max calls per minute, or 0 for no limit
    */
   public RateLimiter(int perMinute) {
-    this.minIntervalMs = perMinute > 0 ? Math.max(1, 60_000L / perMinute) : 0;
+    this.minIntervalMs = perMinute > 0 ? Math.max(1, MILLIS_PER_MINUTE / perMinute) : 0;
   }
 
-  /** Waits until the next call is allowed. */
-  public void acquire() {
-    if (minIntervalMs == 0) {
-      return;
+  /**
+   * Waits until the next call is allowed, for at most {@code maxWaitMs}, so a cancel never waits
+   * for a whole interval.
+   *
+   * @return whether the call may go out now; otherwise the caller tries again on a later fetch
+   */
+  public boolean tryAcquire(long maxWaitMs) {
+    long now = System.currentTimeMillis();
+    long wait = lastCallAt == NEVER_CALLED ? 0 : lastCallAt + minIntervalMs - now;
+    if (wait > maxWaitMs) {
+      FetcherSleep.sleep(maxWaitMs);
+      return false;
     }
-    long wait =
-        lastCallAt == Long.MIN_VALUE ? 0 : lastCallAt + minIntervalMs - System.currentTimeMillis();
     if (wait > 0) {
-      try {
-        Thread.sleep(wait);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+      FetcherSleep.sleep(wait);
     }
     lastCallAt = System.currentTimeMillis();
+    return true;
   }
 }

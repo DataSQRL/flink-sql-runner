@@ -59,8 +59,10 @@ final class CamelFileLister implements FileLister {
   @Override
   public ListedFile next(Predicate<String> skip) throws IOException {
     repository.skip(skip);
-    rateLimiter.acquire();
-    Exchange exchange = runtime.receiveWithRetries(timeoutMs);
+    if (!rateLimiter.tryAcquire(timeoutMs)) {
+      return null;
+    }
+    Exchange exchange = runtime.receive(timeoutMs);
     if (exchange == null) {
       return null;
     }

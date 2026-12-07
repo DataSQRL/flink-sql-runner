@@ -15,28 +15,15 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.polling;
 
-import com.datasqrl.flinkrunner.connector.camel.source.PollErrors;
 import java.io.Serializable;
-import java.time.Duration;
 import org.apache.flink.annotation.Internal;
 
-/** The polling options that cursor and file mode share. Shipped to the task managers. */
+/**
+ * The polling options that cursor and file mode share. Shipped to the task managers.
+ *
+ * @param bounded whether the source finishes after one complete poll
+ * @param rateLimitPerMinute max Camel calls per minute, or 0 for no limit
+ */
 @Internal
-public record PollSettings(
-    PollSchedule pollSchedule,
-    Duration fetchTimeout,
-    boolean bounded,
-    boolean pollWatermarks,
-    int rateLimitPerMinute,
-    int retryMaxAttempts,
-    Duration retryInitialBackoff,
-    Duration retryMaxBackoff)
-    implements Serializable {
-
-  /** Tracks fetch errors when retries are on, otherwise {@code null}: errors fail the fetch. */
-  public PollErrors newPollErrors(String endpointUri) {
-    return retryMaxAttempts > 0
-        ? new PollErrors(endpointUri, retryMaxAttempts, retryInitialBackoff, retryMaxBackoff)
-        : null;
-  }
-}
+public record PollSettings(PollSchedule pollSchedule, boolean bounded, int rateLimitPerMinute)
+    implements Serializable {}
