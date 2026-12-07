@@ -24,8 +24,11 @@ import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.camel.CamelContext;
+import org.apache.camel.Endpoint;
 import org.apache.camel.Exchange;
+import org.apache.camel.component.file.remote.RemoteFileEndpoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -174,6 +177,29 @@ class CamelRuntimeTest {
   }
 
   @Test
+  void givenUnrecoverableStartUpFailure_whenStarting_thenFailsWithoutCountingAnAttempt()
+      throws Exception {
+    List<CamelContext> contexts = new ArrayList<>();
+    UnrecoverableSourceException unrecoverable = new UnrecoverableSourceException("never works");
+    CamelRuntime failing =
+        CamelRuntime.receiving(
+            contextFactory(),
+            pollErrors,
+            endpointUri,
+            endpoint -> {
+              contexts.add(endpoint.getCamelContext());
+              throw unrecoverable;
+            });
+    try {
+      assertThatThrownBy(() -> failing.start(RECEIVE_TIMEOUT_MS)).isSameAs(unrecoverable);
+      assertThat(pollErrors.consecutiveFailures()).isZero();
+      assertThat(contexts.get(0).isStopped()).as("the context of the failed start").isTrue();
+    } finally {
+      failing.close();
+    }
+  }
+
+  @Test
   void givenRetriesOff_whenStartUpFails_thenTheFetchFailsAndTheContextIsClosed() throws Exception {
     List<CamelContext> contexts = new ArrayList<>();
     CamelRuntime failing =
@@ -192,6 +218,29 @@ class CamelRuntimeTest {
       assertThat(contexts.get(0).isStopped()).as("the context of the failed start").isTrue();
     } finally {
       failing.close();
+    }
+  }
+
+  @Test
+  void givenSftpEndpoint_whenRetriesAreOn_thenConnectFailuresThrowUnlessTheEndpointSaysOtherwise()
+      throws Exception {
+    assertThat(throwsOnConnectFailure("sftp://localhost:1/in")).isTrue();
+    // The option's name inside another option's value doesn't count as setting it.
+    assertThat(
+            throwsOnConnectFailure("sftp://localhost:1/in?include=throwExceptionOnConnectFailed"))
+        .isTrue();
+    assertThat(throwsOnConnectFailure("sftp://localhost:1/in?throwExceptionOnConnectFailed=false"))
+        .isFalse();
+  }
+
+  private boolean throwsOnConnectFailure(String sftpUri) throws Exception {
+    AtomicReference<Endpoint> prepared = new AtomicReference<>();
+    try (CamelRuntime sftp =
+        CamelRuntime.receiving(contextFactory(), pollErrors, sftpUri, prepared::set)) {
+      assertThat(sftp.start(RECEIVE_TIMEOUT_MS)).isTrue();
+      return ((RemoteFileEndpoint<?>) prepared.get())
+          .getConfiguration()
+          .isThrowExceptionOnConnectFailed();
     }
   }
 

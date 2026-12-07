@@ -41,4 +41,16 @@ class JsonTest {
     assertThat(Json.body(exchange)).isSameAs(first);
     assertThat(first.get("a").asInt()).isEqualTo(1);
   }
+
+  @Test
+  void givenParsedBody_whenDiscarding_thenExchangeNoLongerHoldsTheTree() {
+    Exchange exchange = new DefaultExchange(new DefaultCamelContext());
+    exchange.getMessage().setBody("{\"a\":1}");
+    exchange.setProperty("mine", "kept");
+    Json.body(exchange);
+
+    Json.discardBody(exchange);
+
+    assertThat(exchange.getProperties()).containsOnlyKeys("mine");
+  }
 }

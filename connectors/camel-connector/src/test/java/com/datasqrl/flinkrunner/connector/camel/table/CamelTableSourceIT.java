@@ -270,6 +270,7 @@ class CamelTableSourceIT {
             + TimerTicks.class.getName()
             + "',"
             + "  'camel.component.timer.includeMetadata' = 'true',"
+            + "  'ack.unverified-component' = 'allow',"
             + "  'scan.bounded' = 'true',"
             + WAIT_FOR_TIMER
             + ", "
@@ -419,9 +420,24 @@ class CamelTableSourceIT {
     tEnv.executeSql(
         "CREATE TABLE numbers (n STRING) WITH ('connector' = 'camel', 'source.class' = '"
             + BoundComponent.class.getName()
-            + "')");
+            + "', 'ack.unverified-component' = 'allow')");
 
     assertThat(tEnv.explainSql("SELECT n FROM numbers")).contains("numbers");
+  }
+
+  @Test
+  void givenAckTableOnUnverifiedComponent_whenPlanning_thenRejectedUnlessAllowed() {
+    TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    tEnv.executeSql(
+        "CREATE TABLE ticks (counter STRING) WITH ('connector' = 'camel', 'source.class' = '"
+            + TimerTicks.class.getName()
+            + "')");
+
+    assertPlanningFails(
+        tEnv,
+        "SELECT counter FROM ticks",
+        ValidationException.class,
+        "Set 'ack.unverified-component' = 'allow'");
   }
 
   @Test

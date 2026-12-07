@@ -59,6 +59,9 @@ import org.junit.jupiter.api.Test;
  */
 class CamelCursorSourceIT {
 
+  // A poll that finds a new row requests once more, to see that it has caught up.
+  private static final int REQUESTS_OF_ONE_POLL = 2;
+
   private final List<long[]> rows = new CopyOnWriteArrayList<>();
   private volatile boolean sorted = true;
   private volatile long delayMs;
@@ -159,8 +162,20 @@ class CamelCursorSourceIT {
     // The API takes longer to answer than the second input's watermark trails the wall clock.
     delayMs = 3 * PolledRecords.CLOCK_LAG.toMillis();
     startApi();
-    rowsAddedAfterRequests(2, 1, 10);
-    rowsAddedAfterRequests(5, 2, 20);
+    PolledRecords.resetCollected();
+    Thread adder =
+        new Thread(
+            () -> {
+              // The API has nothing until the operator's watermark has moved without it, and the
+              // second row only appears once the poll that read the first is over.
+              PolledRecords.awaitOperatorWatermark();
+              addRows(1, 10);
+              PolledRecords.awaitCollected(1);
+              awaitRequests(api.requests().size() + REQUESTS_OF_ONE_POLL);
+              addRows(2, 20);
+            });
+    adder.setDaemon(true);
+    adder.start();
 
     List<Polled> seen =
         PolledRecords.collectBesideClock(
@@ -563,20 +578,20 @@ class CamelCursorSourceIT {
 
   /** Adds the rows once the API has answered a few requests. */
   private void rowsAddedLater(long... idTs) {
-    rowsAddedAfterRequests(3, idTs);
-  }
-
-  private void rowsAddedAfterRequests(int requests, long... idTs) {
     Thread adder =
         new Thread(
             () -> {
-              while (api.requests().size() < requests) {
-                sleep(10);
-              }
+              awaitRequests(3);
               addRows(idTs);
             });
     adder.setDaemon(true);
     adder.start();
+  }
+
+  private void awaitRequests(int requests) {
+    while (api.requests().size() < requests) {
+      sleep(10);
+    }
   }
 
   private List<String> queries() {

@@ -15,8 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source;
 
-import com.datasqrl.flinkrunner.connector.camel.source.CamelClasspath.MissingComponentException;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +64,7 @@ public final class CamelRuntime implements AutoCloseable {
   private static final long NO_WAIT = 0;
   private static final Duration PENDING_ACKS_TIMEOUT = Duration.ofSeconds(30);
   private static final String JMS_ENDPOINT_CLASS = "org.apache.camel.component.jms.JmsEndpoint";
+  private static final String THROW_ON_CONNECT_FAILED = "throwExceptionOnConnectFailed";
 
   private final CamelContextFactory contextFactory;
   private final PollErrors pollErrors;
@@ -134,7 +135,8 @@ public final class CamelRuntime implements AutoCloseable {
    * <p>A start-up that fails, such as a component that can't log in, counts as a failed fetch
    * attempt and is tried again on a later call: this returns {@code false}, after waiting up to
    * {@code waitMs} while backing off. It throws once too many attempts in a row have failed, and on
-   * the first failure with retries off. What a failed start-up had started is stopped.
+   * the first failure with retries off. What a failed start-up had started is stopped. An {@link
+   * UnrecoverableSourceException} is thrown as it is, without counting as an attempt.
    *
    * @return whether Camel is started
    */
@@ -150,7 +152,7 @@ public final class CamelRuntime implements AutoCloseable {
     try {
       startCamel();
       return true;
-    } catch (MissingComponentException e) {
+    } catch (UnrecoverableSourceException e) {
       throw e;
     } catch (RuntimeException e) {
       pollErrors.failed(e);
@@ -181,6 +183,8 @@ public final class CamelRuntime implements AutoCloseable {
     CamelContextFactory.requireComponent(context, endpointUri);
     try {
       endpointSetup.configure(context.getEndpoint(endpointUri));
+    } catch (UnrecoverableSourceException e) {
+      throw e;
     } catch (Exception e) {
       throw new IllegalStateException("Cannot configure " + URISupport.sanitizeUri(endpointUri), e);
     }
@@ -191,7 +195,7 @@ public final class CamelRuntime implements AutoCloseable {
       reportErrorsTo(endpoint);
     }
     if (isJms(endpoint)) {
-      jmsConsumer = new TransactedJmsConsumer(endpoint);
+      jmsConsumer = new TransactedJmsConsumer(endpoint, pollErrors.failuresBeforeGivingUp());
     }
   }
 
@@ -249,7 +253,7 @@ public final class CamelRuntime implements AutoCloseable {
         unacked.incrementAndGet();
       }
       return exchange;
-    } catch (MissingComponentException e) {
+    } catch (UnrecoverableSourceException e) {
       throw e;
     } catch (RuntimeException e) {
       pollErrors.receiveFailed(e);
@@ -326,7 +330,7 @@ public final class CamelRuntime implements AutoCloseable {
         pollErrors.succeeded();
         return response;
       }
-    } catch (MissingComponentException e) {
+    } catch (UnrecoverableSourceException e) {
       throw e;
     } catch (RuntimeException e) {
       failure = e;
@@ -376,6 +380,17 @@ public final class CamelRuntime implements AutoCloseable {
     }
   }
 
+  /** Whether the endpoint's URI sets the parameter itself, so the source leaves it alone. */
+  public static boolean setsParameter(Endpoint endpoint, String name) {
+    try {
+      return URISupport.parseQuery(URISupport.extractQuery(endpoint.getEndpointUri()))
+          .containsKey(name);
+    } catch (URISyntaxException e) {
+      throw new IllegalArgumentException(
+          "Cannot read the parameters of " + URISupport.sanitizeUri(endpoint.getEndpointUri()), e);
+    }
+  }
+
   /**
    * Whether the endpoint belongs to camel-jms or a component built on it. Compares class names,
    * because camel-jms is only on the classpath of jobs that read from JMS.
@@ -397,11 +412,11 @@ public final class CamelRuntime implements AutoCloseable {
   private void reportErrorsTo(Endpoint endpoint) {
     // FTP and SFTP skip a poll they can't connect or log in for, logging one WARN, unless told
     // to throw.
-    if (!endpoint.getEndpointUri().contains("throwExceptionOnConnectFailed")) {
+    if (!setsParameter(endpoint, THROW_ON_CONNECT_FAILED)) {
       PropertyConfigurer configurer = endpoint.getComponent().getEndpointPropertyConfigurer();
       if (configurer != null) {
         configurer.configure(
-            endpoint.getCamelContext(), endpoint, "throwExceptionOnConnectFailed", true, true);
+            endpoint.getCamelContext(), endpoint, THROW_ON_CONNECT_FAILED, true, true);
       }
     }
     if (endpoint instanceof ScheduledPollEndpoint scheduled) {

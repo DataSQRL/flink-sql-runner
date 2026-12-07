@@ -16,6 +16,7 @@
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelClasspath;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSource;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceBuilder;
@@ -23,15 +24,22 @@ import com.datasqrl.flinkrunner.connector.camel.source.ContractTypes;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
 import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
+import com.datasqrl.flinkrunner.connector.camel.source.UnrecoverableSourceException;
+import java.time.Duration;
 import java.util.Objects;
+import java.util.Set;
 import org.apache.camel.Endpoint;
 import org.apache.camel.Exchange;
 import org.apache.camel.support.DefaultEndpoint;
+import org.apache.camel.support.ScheduledPollEndpoint;
+import org.apache.camel.util.URISupport;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A Flink source that reads an {@link AckSource} from its Camel consumer endpoint, in ack mode:
@@ -49,11 +57,14 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
  *
  * <p>At-least-once needs a component that commits when its exchange completes. One that commits
  * inside its own {@code receive} loses what no checkpoint covered when the job fails. camel-jms and
- * the components built on it do, and are read through a transacted session instead; no other
- * component is checked.
+ * the components built on it do, and are read through a transacted session instead. Only the
+ * components verified to commit after the checkpoint are read without being told to, see {@link
+ * #isVerified(String)} and {@link Builder#unverifiedComponent(UnverifiedComponent)}.
  */
 @Internal
 public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
+
+  private static final Logger LOG = LoggerFactory.getLogger(CamelAckSource.class);
 
   /**
    * Exchanges Camel's polling consumer may hold that were taken from the source system but not yet
@@ -61,11 +72,47 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
    */
   private static final int FETCH_AHEAD = 1;
 
+  private static final String DELAY_PARAMETER = "delay";
+  private static final String INITIAL_DELAY_PARAMETER = "initialDelay";
+  // What a scheduled-poll endpoint uses when its initial delay isn't set; Camel doesn't expose it.
+  private static final Duration DEFAULT_INITIAL_DELAY = Duration.ofSeconds(1);
+
+  /** What to do with an endpoint whose component isn't {@linkplain #isVerified verified}. */
+  public enum UnverifiedComponent {
+    /** The source fails, at planning where the endpoint is known by then. */
+    FAIL,
+    /** The source reads it, on the user's word that it commits when its exchange completes. */
+    ALLOW
+  }
+
+  /**
+   * The components known to commit a message only after the checkpoint that covers it: the file
+   * components commit when their exchange completes, and the JMS ones are read through the source's
+   * own transacted session. A name only joins them with a failover test.
+   */
+  private static final Set<String> VERIFIED_COMPONENTS =
+      Set.of("file", "ftp", "ftps", "sftp", "jms", "activemq", "activemq6", "amqp");
+
   private final AckSettings<?, R> settings;
 
   private CamelAckSource(AckSettings<?, R> settings) {
     super(settings.common().producedType(), settings.isBounded());
     this.settings = settings;
+  }
+
+  /** Whether the component is known to commit a message only after its checkpoint. */
+  public static boolean isVerified(String component) {
+    return VERIFIED_COMPONENTS.contains(component);
+  }
+
+  /** The error for an ack source that reads from a component that isn't verified. */
+  public static String unverifiedComponent(String component, String user) {
+    return "Camel component '"
+        + component
+        + "', read by "
+        + user
+        + ", is not verified to commit a message only after the checkpoint that covers it. A"
+        + " component that acknowledges earlier loses messages when the job fails.";
   }
 
   /** Emits what the source maps, typed by {@link AckSource}'s type argument. */
@@ -95,7 +142,7 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
             contextFactory(settings.source(), common, context),
             pollErrors(settings.endpointUri(), common, context),
             settings.endpointUri(),
-            CamelAckSource::limitFetchAhead);
+            endpoint -> prepare(endpoint, common.fetchTimeout(), settings.unverifiedComponent()));
     RecordMapper<Exchange, OUT, R> mapper =
         new RecordMapper<>(
             settings.source()::map,
@@ -127,6 +174,7 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
     private final AckSource<OUT> source;
     private int maxPending = 10_000;
     private int stopAfterEmptyPolls;
+    private UnverifiedComponent unverifiedComponent = UnverifiedComponent.FAIL;
 
     private Builder(
         AckSource<OUT> source, RecordConverter<OUT, R> converter, TypeInformation<R> producedType) {
@@ -149,6 +197,17 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
       return this;
     }
 
+    /**
+     * Reads from a component that isn't {@linkplain CamelAckSource#isVerified verified} to commit
+     * only after a checkpoint. Allow it only for a component that commits when its exchange
+     * completes: one that acknowledges earlier loses messages when the job fails. By default such
+     * an endpoint fails the source.
+     */
+    public Builder<OUT, R> unverifiedComponent(UnverifiedComponent unverifiedComponent) {
+      this.unverifiedComponent = Objects.requireNonNull(unverifiedComponent, "unverifiedComponent");
+      return this;
+    }
+
     public CamelAckSource<R> build() {
       String endpointUri = Objects.requireNonNull(source.endpoint(), "endpoint()");
       if (maxPending <= 0) {
@@ -159,7 +218,12 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
       }
       return new CamelAckSource<>(
           new AckSettings<>(
-              source, sourceSettings(), endpointUri, maxPending, stopAfterEmptyPolls));
+              source,
+              sourceSettings(),
+              endpointUri,
+              maxPending,
+              stopAfterEmptyPolls,
+              unverifiedComponent));
     }
   }
 
@@ -174,6 +238,59 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
     if (endpoint instanceof DefaultEndpoint fetching) {
       fetching.setPollingConsumerQueueSize(FETCH_AHEAD);
       fetching.setPollingConsumerBlockWhenFull(true);
+    }
+  }
+
+  /**
+   * A receive from a scheduled-poll consumer waits at least the consumer's delay, whatever timeout
+   * it is given, and a receive that should not wait at all waits that long too. Components poll as
+   * rarely as once a minute by default, and make their first poll a second after they start. So
+   * both delays are cut to the fetch timeout, unless the endpoint sets them.
+   */
+  private static void limitPollDelay(ScheduledPollEndpoint endpoint, Duration fetchTimeout) {
+    long limit = Math.max(1, endpoint.getTimeUnit().convert(fetchTimeout));
+    long delay = endpoint.getDelay() < 0 ? endpoint.getDefaultDelay() : endpoint.getDelay();
+    if (delay > limit && !CamelRuntime.setsParameter(endpoint, DELAY_PARAMETER)) {
+      endpoint.setDelay(limit);
+    }
+    long initialDelay =
+        endpoint.getInitialDelay() < 0
+            ? endpoint.getTimeUnit().convert(DEFAULT_INITIAL_DELAY)
+            : endpoint.getInitialDelay();
+    if (initialDelay > limit && !CamelRuntime.setsParameter(endpoint, INITIAL_DELAY_PARAMETER)) {
+      endpoint.setInitialDelay(limit);
+    }
+  }
+
+  /**
+   * The same check planning runs, for an endpoint whose component planning couldn't know, such as
+   * one a property placeholder names.
+   */
+  private static void requireVerified(Endpoint endpoint, UnverifiedComponent unverifiedComponent) {
+    String uri = endpoint.getEndpointUri();
+    CamelClasspath.scheme(uri)
+        .filter(component -> !isVerified(component))
+        .ifPresent(
+            component -> {
+              String problem =
+                  unverifiedComponent(component, "endpoint '" + URISupport.sanitizeUri(uri) + "'");
+              if (unverifiedComponent == UnverifiedComponent.FAIL) {
+                throw new UnrecoverableSourceException(
+                    problem
+                        + " Allow it with unverifiedComponent(ALLOW) on the source's builder if"
+                        + " the component commits when its exchange completes.");
+              }
+              LOG.warn("{} It is read because the source allows it.", problem);
+            });
+  }
+
+  /** Checks and configures the source's endpoint before Camel creates its consumer. */
+  static void prepare(
+      Endpoint endpoint, Duration fetchTimeout, UnverifiedComponent unverifiedComponent) {
+    requireVerified(endpoint, unverifiedComponent);
+    limitFetchAhead(endpoint);
+    if (endpoint instanceof ScheduledPollEndpoint scheduled) {
+      limitPollDelay(scheduled, fetchTimeout);
     }
   }
 }

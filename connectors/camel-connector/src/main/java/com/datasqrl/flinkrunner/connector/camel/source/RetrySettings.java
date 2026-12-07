@@ -46,6 +46,11 @@ public record RetrySettings(int maxAttempts, Duration initialBackoff, Duration m
     return maxAttempts > 0;
   }
 
+  /** How many failures in a row fail the job: the first one with retries off. */
+  public int failuresBeforeGivingUp() {
+    return Math.max(1, maxAttempts);
+  }
+
   /** The delay after {@code consecutiveFailures} failed attempts in a row. */
   public Duration backoff(int consecutiveFailures) {
     long doubled = initialBackoff.toMillis() << Math.min(consecutiveFailures - 1, MAX_DOUBLINGS);

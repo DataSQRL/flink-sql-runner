@@ -39,6 +39,11 @@ import org.slf4j.LoggerFactory;
  * snapshot until the commit. A checkpoint commits when it completes if every received message was
  * emitted before its snapshot; otherwise the commit takes one more checkpoint.
  *
+ * <p>The transaction therefore stays open for at least a checkpoint interval and holds up to {@code
+ * maxPending} messages, and brokers limit both. A broker that rolls such a transaction back fails
+ * its commit every time, so after too many failed commits in a row the source fails instead of
+ * receiving the same messages forever.
+ *
  * <p>The endpoint supplies the connection factory, the queue, the selector and the mapping of JMS
  * messages to exchanges. camel-jms's other consumer options don't apply.
  *
@@ -55,13 +60,21 @@ final class TransactedJmsConsumer implements AutoCloseable {
   // A commit still waits for the receive under way, so for up to the receive timeout.
   private final ReentrantLock sessionLock = new ReentrantLock(true);
   private final AtomicInteger unacknowledged = new AtomicInteger();
+  private final int maxCommitFailures;
   private volatile boolean pauseRequested;
+
+  // Guarded by sessionLock.
+  private int commitFailures;
 
   private Connection connection;
   private Session session;
   private MessageConsumer consumer;
 
-  TransactedJmsConsumer(Endpoint endpoint) {
+  /**
+   * @param maxCommitFailures failed commits in a row that fail the source
+   */
+  TransactedJmsConsumer(Endpoint endpoint, int maxCommitFailures) {
+    this.maxCommitFailures = maxCommitFailures;
     this.endpoint = (JmsEndpoint) endpoint;
     this.sanitizedUri = URISupport.sanitizeUri(endpoint.getEndpointUri());
     // A topic redelivers only to a durable subscription, which needs a subscription name and
@@ -123,20 +136,38 @@ final class TransactedJmsConsumer implements AutoCloseable {
   /**
    * Counts exchanges that a completed checkpoint covers, and commits once every received message is
    * among them. A failed commit is logged, and the broker delivers the messages again. Called on
-   * the acker thread; the runtime handles an {@link Error}.
+   * the acker thread; the runtime fails the source when this throws.
+   *
+   * @throws IllegalStateException once too many commits in a row have failed
    */
   void acknowledged(int exchanges) {
     sessionLock.lock();
     try {
       if (unacknowledged.addAndGet(-exchanges) == 0 && session != null) {
         session.commit();
+        commitFailures = 0;
       }
     } catch (JMSException | RuntimeException e) {
-      LOG.warn(
-          "Failed to commit the messages received from {}, the broker delivers them again",
-          sanitizedUri,
-          e);
       disconnect();
+      commitFailures++;
+      if (commitFailures >= maxCommitFailures) {
+        throw new IllegalStateException(
+            "Failed to commit the messages received from "
+                + sanitizedUri
+                + " "
+                + commitFailures
+                + " times in a row. A transaction is open for at least a checkpoint interval"
+                + " and holds up to ack.max-pending messages: check the broker's limits on the"
+                + " age and size of a transaction.",
+            e);
+      }
+      LOG.warn(
+          "Failed to commit the messages received from {} (failure {} of {}), the broker"
+              + " delivers them again",
+          sanitizedUri,
+          commitFailures,
+          maxCommitFailures,
+          e);
     } finally {
       sessionLock.unlock();
     }

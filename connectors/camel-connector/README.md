@@ -42,6 +42,9 @@ connector checks the classpath when the job is planned:
   binds with `@Bind` under that name counts as present.
 - Planning fails for a `camel.component.*` key that isn't `camel.component.<name>.<option>`, for a
   `@Bind` method that takes arguments, and for two `@Bind` methods with one name.
+- Planning fails for an ack source whose endpoint names a component that isn't verified to commit
+  after the checkpoint, unless `ack.unverified-component` allows it, see
+  [Ack mode](#ack-mode-1).
 - A cursor source's requests are only built at runtime, so a request to a missing component fails
   the job there, without retries. So does an endpoint whose component comes from a property
   placeholder.
@@ -273,7 +276,8 @@ Source classes log through the SLF4J API, which Flink provides.
 | `cursor.reset` | `never`, `per-poll` | `never` | cursor | `per-poll` pages from `initial()` on every poll: a full refresh |
 | `cursor.lookback` | Duration | 0 | cursor | Starts every request this far before the position |
 | `ack.max-pending` | Integer | 10000 | ack | Max messages held awaiting a checkpoint |
-| `ack.empty-polls` | Integer | 3 | ack | With `scan.bounded`, empty receives in a row before the source finishes |
+| `ack.unverified-component` | `fail`, `allow` | `fail` | ack | Whether to read from a component not verified to commit only after a checkpoint, see ack mode below |
+| `ack.empty-polls` | Integer | 3 | ack | With `scan.bounded`, empty receives in a row before the source finishes; a heuristic, see below |
 | `file.ready` | `stable-size`, `trigger:<suffix>`, `none` | `stable-size` | file | When a listed file is ready to read |
 | `file.order` | `name`, `mtime`, `none` | `name` | file | The order files are read in |
 | `file.snapshot-unit` | `file`, `listing` | `file` | file | What one snapshot is |
@@ -295,7 +299,11 @@ and is retried the same way. A missing Camel component fails the job straight aw
 source after one listing is fully processed, and an ack source after `ack.empty-polls` empty
 receives in a row. A receive counts as empty only when it reached the endpoint and no fetch failed
 since the previous one: a failing endpoint fails the job after `retry.max-attempts` instead of
-looking empty. With `retry.max-attempts = 0`, a component that reports a failed poll only to
+looking empty. Empty is still a heuristic, not proof that the source system is drained: SQS short
+polling can answer with nothing while messages wait, so use long polling (`waitTimeSeconds`)
+there, and a receive can time out before the component has polled at all. Keep
+`ack.empty-polls` times `fetch.timeout` well above the time the system needs to answer; what a
+bounded run leaves behind is delivered on the next run. With `retry.max-attempts = 0`, a component that reports a failed poll only to
 Camel's poll strategy or exception handler, such as SQS, has it logged, and the receive still looks
 empty; one whose `receive` throws, such as JMS or file, fails the job. Under `execution.runtime-mode = BATCH`, cursor and file sources are bounded
 without the option. Ack sources are rejected in BATCH mode, because without checkpoints there is no
@@ -368,10 +376,20 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   completes. Then `ConsumerTemplate.doneUoW` runs on a separate acker thread, which fires the
   component's own commit (delete the file, delete the SQS message, ...). Nothing is restored from
   state; the source system redelivers whatever was never acknowledged.
-- That only holds for a component that commits when its exchange completes. One that commits
-  inside its own `receive` (`sjms`, for example) loses whatever no checkpoint covered when the job
-  fails, and nothing checks for it. So far `file`, `jms`, `amqp` and `activemq6` have a failover
-  test.
+- An exchange is held without its body, which is dropped once `map` returns, together with the
+  tree `Json.body` parsed from it: only the headers, properties and completion callbacks wait
+  for the checkpoint. A JMS client still keeps its own copy of every unacknowledged message.
+- That only holds for a component that commits when its exchange completes. One that
+  acknowledges earlier, inside its own `receive` (`sjms`, for example) or when it hands the message
+  over, loses whatever no checkpoint covered when the job fails, without a trace.
+- So an ack source only reads from the components verified to commit after the checkpoint:
+  `file`, `ftp`, `ftps`, `sftp`, `jms`, `activemq`, `activemq6` and `amqp`. Of these, `file`,
+  `jms`, `amqp` and `activemq6` have a failover test; the others share their code. Any other
+  component fails planning, or fails the job when it starts if a property placeholder names the
+  component. `'ack.unverified-component' = 'allow'` reads it anyway and logs a warning: set it only
+  for a component that commits when its exchange completes. SQS, Service Bus in peek-lock mode and
+  IMAP are expected to, but have no failover test here. The check goes by the component's name in
+  the endpoint, so a JMS component the source binds under another name needs the option too.
 - `jms` and the components built on it (`amqp`, `activemq`, `activemq6`) also commit inside
   `receive`, so the source reads their queue through a transacted JMS session it owns instead. A
   transaction commits everything the session received, so the commit waits until a completed
@@ -381,6 +399,14 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   checkpoint interval. An aborted checkpoint ends the pause, and the next snapshot starts it
   again. The endpoint supplies the connection factory, queue, selector and message
   mapping; camel-jms's other consumer options don't apply, and topics are rejected.
+- That JMS transaction stays open for at least a checkpoint interval and holds up to
+  `ack.max-pending` messages, and brokers limit both: ActiveMQ Artemis, for one, rolls back a
+  transaction older than its `transaction-timeout` (5 minutes by default), and IBM MQ caps the
+  uncommitted messages of a transaction with `MAXUMSGS` (10,000 by default, the same as
+  `ack.max-pending`). Keep the time a checkpoint takes plus its interval, and `ack.max-pending`,
+  below the broker's limits. A commit the broker refuses is logged and its messages are delivered
+  again; after `retry.max-attempts` failed commits in a row the job fails, at the first one with
+  retries off.
 - `ack.max-pending` pauses receiving while that many exchanges wait for a checkpoint. The
   checkpoint interval must stay below any visibility or lease timeout of the source system.
 - Camel takes at most one message from the source system ahead of a receive: the source sets the
@@ -389,6 +415,12 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   keep such batches small next to `ack.max-pending`.
 - A poll is one receive that waits up to `fetch.timeout`, plus whatever else is ready. Every
   record carries the timestamp at which its poll started.
+- A component that polls on a schedule, such as SQS or mail, makes every receive wait at least
+  its `delay`, whatever `fetch.timeout` says, and makes its first poll `initialDelay` after it
+  starts. Components default to as much as a minute between polls, so the source cuts both to
+  `fetch.timeout` unless the endpoint sets them. Set `delay` in the endpoint to poll less often,
+  as a mail server may ask for: the fetcher then blocks that long per receive, records reach
+  Flink that much later, and `ack.empty-polls` receives take that much longer.
 - With `retry.max-attempts` above 0, Camel's fetch errors back off exponentially and fail the job
   after that many failures in a row. With 0, Camel logs a failed poll and polls again. A receive
   that returns, with or without a message, ends a row of failures; a failure while taking the
@@ -444,6 +476,19 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   again.
 - `file.ready`: `stable-size` (Camel's `readLock=changed`), `trigger:<suffix>` (Camel's
   `doneFileName`) or `none`. `file.order`: `name`, `mtime` or `none`.
+- Reading has a cost per file, all of it on the fetcher thread:
+  - Camel hands over one file per listing, so reading K new files lists the location K + 1
+    times, and every listing counts against `rate-limit`.
+  - `stable-size` can't succeed on its first look at a file: it waits one
+    `readLockCheckInterval` and compares again. That is 1 s per file for `file:` and 5 s for
+    `ftp:` and `sftp:` by default, so a backlog of 1,000 files on SFTP spends over an hour
+    waiting. Lower `readLockCheckInterval` in the location, or where writers rename finished files
+    into place or write a trigger file, use `file.ready = 'none'` or `'trigger:<suffix>'`, which
+    don't wait.
+  - Camel's `readLockMinAge` skips the wait for files older than the given age, but it compares
+    the file's modification time with the TaskManager's clock. With a server whose clock runs
+    behind, a file still being written passes as old enough and is read half-written, so only use
+    it where the clocks agree.
 - `file.snapshot-unit`: with `file` each new file is a unit with its own timestamp. With
   `listing` a poll first lists all versions, and if the set changed, every file of the listing is
   read at one timestamp, for multi-part snapshots.

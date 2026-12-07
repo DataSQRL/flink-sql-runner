@@ -33,8 +33,10 @@ class TransactedJmsConsumerTest {
 
   private static final String QUEUE = "shipments";
   private static final long RECEIVE_TIMEOUT_MS = 2_000;
+  private static final int MAX_COMMIT_FAILURES = 2;
 
   private TestJmsBroker broker;
+  private int port;
   private DefaultCamelContext camel;
   private TransactedJmsConsumer consumer;
 
@@ -43,7 +45,9 @@ class TransactedJmsConsumerTest {
     broker = new TestJmsBroker();
     camel = new DefaultCamelContext();
     camel.start();
-    consumer = new TransactedJmsConsumer(camel.getEndpoint(broker.endpointUri("jms", QUEUE)));
+    consumer =
+        new TransactedJmsConsumer(
+            camel.getEndpoint(broker.endpointUri("jms", QUEUE)), MAX_COMMIT_FAILURES);
   }
 
   @AfterEach
@@ -121,11 +125,54 @@ class TransactedJmsConsumerTest {
   }
 
   @Test
+  void givenCommitsThatKeepFailing_whenTheLimitIsReached_thenAcknowledgingFails() throws Exception {
+    failACommit();
+    restartBroker();
+    broker.send(QUEUE, "b");
+    assertThat(awaitBody()).isEqualTo("b");
+    broker.close();
+
+    assertThatThrownBy(() -> consumer.acknowledged(1))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(MAX_COMMIT_FAILURES + " times in a row");
+  }
+
+  @Test
+  void givenFailedCommit_whenTheNextCommitSucceeds_thenFailuresInARowStartAgain() throws Exception {
+    failACommit();
+    restartBroker();
+    broker.send(QUEUE, "b");
+    assertThat(awaitBody()).isEqualTo("b");
+    consumer.acknowledged(1);
+    assertThat(broker.depth(QUEUE)).isZero();
+
+    broker.send(QUEUE, "c");
+    assertThat(awaitBody()).isEqualTo("c");
+    broker.close();
+
+    consumer.acknowledged(1);
+  }
+
+  @Test
   void givenTopicEndpoint_whenCreatingTheConsumer_thenRejected() throws Exception {
     String topicUri = broker.endpointUri("jms", QUEUE).replace(":queue:", ":topic:");
 
-    assertThatThrownBy(() -> new TransactedJmsConsumer(camel.getEndpoint(topicUri)))
+    assertThatThrownBy(
+            () -> new TransactedJmsConsumer(camel.getEndpoint(topicUri), MAX_COMMIT_FAILURES))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /** Receives a message and loses the broker before its commit. */
+  private void failACommit() throws Exception {
+    broker.send(QUEUE, "a");
+    receive(1);
+    port = broker.openWirePort();
+    broker.close();
+    consumer.acknowledged(1);
+  }
+
+  private void restartBroker() throws Exception {
+    broker = new TestJmsBroker(port);
   }
 
   private List<String> receive(int count) {

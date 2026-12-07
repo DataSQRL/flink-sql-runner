@@ -18,7 +18,9 @@ package com.datasqrl.flinkrunner.connector.camel.source;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
@@ -57,7 +59,11 @@ public final class PolledRecords {
   private static final long CLOCK_TICK_MS = 5;
   private static final int TICKS_PER_REPORT = 10;
 
+  private static final Duration OTHER_THREAD_TIMEOUT = Duration.ofMinutes(1);
+  private static final long OTHER_THREAD_CHECK_MS = 20;
+
   private static final AtomicInteger COLLECTED = new AtomicInteger();
+  private static final AtomicBoolean OPERATOR_WATERMARK_MOVED = new AtomicBoolean();
 
   private PolledRecords() {}
 
@@ -117,7 +123,13 @@ public final class PolledRecords {
     List<Polled> polled = new ArrayList<>();
     try (CloseableIterator<String> results = described.executeAndCollect()) {
       while (!done.test(polled) && results.hasNext()) {
-        polled.add(parse(results.next()));
+        Polled next = parse(results.next());
+        polled.add(next);
+        if (!next.isTick()) {
+          COLLECTED.incrementAndGet();
+        } else if (next.watermark() > Long.MIN_VALUE) {
+          OPERATOR_WATERMARK_MOVED.set(true);
+        }
       }
     }
     return polled;
@@ -142,14 +154,41 @@ public final class PolledRecords {
     return value + "|" + timestamp + "|" + watermark;
   }
 
-  /** Starts counting the records {@link #collect} hands out from zero. */
+  /**
+   * Starts counting the source's records that are handed out from zero, and forgets that the
+   * operator's watermark moved. Call it before starting a thread that waits for either.
+   */
   public static void resetCollected() {
     COLLECTED.set(0);
+    OPERATOR_WATERMARK_MOVED.set(false);
   }
 
-  /** How many records {@link #collect} has handed out since the reset, for other test threads. */
-  public static int collectedSoFar() {
-    return COLLECTED.get();
+  /** Lets another test thread wait until that many records of the source were handed out. */
+  public static void awaitCollected(int count) {
+    await(() -> COLLECTED.get() >= count);
+  }
+
+  /**
+   * Lets another test thread wait until {@link #collectBesideClock} has handed out a tick that
+   * shows the operator's watermark moving, which it only does once the source no longer holds it
+   * back. A test that feeds the source from then on knows the watermark moved while the source was
+   * quiet, however long the job took to start.
+   */
+  public static void awaitOperatorWatermark() {
+    await(OPERATOR_WATERMARK_MOVED::get);
+  }
+
+  /** Gives up after a while, so that a test fails on its assertions rather than hanging. */
+  private static void await(BooleanSupplier condition) {
+    long deadline = System.nanoTime() + OTHER_THREAD_TIMEOUT.toNanos();
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      try {
+        Thread.sleep(OTHER_THREAD_CHECK_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
   }
 
   private static final class Describe extends ProcessFunction<String, String> {

@@ -20,7 +20,8 @@ import org.apache.camel.Exchange;
 /**
  * What the ack fetcher hands to the emitter: a received exchange with its mapped value, or the
  * start or end of a poll. The value is {@code null} when the mapper dropped the record or failed on
- * it; the exchange is still acknowledged. The timestamp is the poll's, shared by its records.
+ * it; the exchange is still acknowledged, and no longer has its body. The timestamp is the poll's,
+ * shared by its records.
  */
 record AckRecord<OUT>(Kind kind, OUT value, Exchange exchange, long timestamp) {
 
