@@ -1,5 +1,8 @@
 # Comment- and label-driven cloud-compilation sync workflow
 
+## Status
+Retired. `.github/workflows/test-cloud-compilation.yml` was removed when the org moved its cross-repo automation off `BOT_PAT`, a maintainer's personal token, onto the `datasqrl-gitops-bot` GitHub App. The sync was opt-in, `cloud-compilation/build` was never a required check here, and nothing else depended on it, so it was dropped rather than migrated. Test a flink-sql-runner change against cloud-compilation by pinning its `pr-N` image in a cloud-compilation branch by hand. The decisions below describe the workflow as it was.
+
 ## Summary
 Adds a GitHub Actions workflow that lets contributors test a flink-sql-runner PR end-to-end against cloud-compilation. Contributors kick the flow off by commenting `/test-cloud-compilation`, which both syncs the PR to a cloud-compilation branch and tags the flink-sql-runner PR with the `cloud-compilation` label. Once the label is on a PR, every subsequent push re-syncs; when it isn't, the workflow posts a passing skip status so `cloud-compilation/build` can be required without blocking unrelated PRs.
 
