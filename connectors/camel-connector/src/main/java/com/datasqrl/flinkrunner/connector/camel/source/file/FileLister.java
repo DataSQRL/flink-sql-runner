@@ -36,8 +36,8 @@ interface FileLister {
 
   /**
    * The next file of the listing whose version {@code skip} doesn't reject, {@link #DONE}, or
-   * {@code null} when nothing could be fetched right now (an error being retried, or a backoff), so
-   * the caller tries again later.
+   * {@code null} when nothing could be fetched right now (an error being retried, a backoff, or the
+   * rate limit), so the caller tries again later.
    */
   ListedFile next(Predicate<String> skip) throws IOException;
 

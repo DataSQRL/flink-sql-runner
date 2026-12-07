@@ -42,9 +42,16 @@ public interface FileSource<OUT, IN> extends Serializable {
    * InputStream} or {@code byte[]}, and the {@code CamelFileName} header its path relative to the
    * location, or the URL. The returned records may be read lazily; if the iterable or its iterator
    * is {@link AutoCloseable}, it is closed once the file is read.
+   *
+   * <p>Throwing here, or while the records are iterated, fails the job: unlike a record {@link
+   * #map(Object)} throws on, a file that can't be parsed is never skipped. A restart reads the file
+   * again first, so the job keeps failing until the file is fixed or removed.
    */
   Iterable<IN> records(Exchange file) throws Exception;
 
-  /** Per-record filter/map. Returning {@code null} drops the record; throwing skips it. */
+  /**
+   * Per-record filter/map. Returning {@code null} drops the record; throwing skips it, or fails the
+   * job if the source is set up to.
+   */
   OUT map(IN record) throws Exception;
 }

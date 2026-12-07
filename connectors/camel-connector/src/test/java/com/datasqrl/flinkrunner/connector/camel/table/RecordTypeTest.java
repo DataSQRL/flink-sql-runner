@@ -83,7 +83,7 @@ class RecordTypeTest {
           FIELD("inner", ROW(FIELD("x", STRING()))));
 
   @Test
-  void bridgesEveryDocumentedType() {
+  void givenEveryDocumentedType_whenBridging_thenStructuredTypeWithEveryAttribute() {
     DataType bridged = RecordType.bridge(Everything.class, EVERYTHING_ROW);
 
     assertThat(bridged.getLogicalType().getTypeRoot()).isEqualTo(LogicalTypeRoot.STRUCTURED_TYPE);
@@ -96,7 +96,7 @@ class RecordTypeTest {
   }
 
   @Test
-  void rejectsAColumnTheRecordLacks() {
+  void givenColumnTheRecordLacks_whenBridging_thenRejected() {
     assertThatThrownBy(
             () -> RecordType.bridge(One.class, ROW(FIELD("a", STRING()), FIELD("b", STRING()))))
         .isInstanceOf(ValidationException.class)
@@ -105,7 +105,7 @@ class RecordTypeTest {
   }
 
   @Test
-  void rejectsAComponentTheTableLacks() {
+  void givenComponentTheTableLacks_whenBridging_thenRejected() {
     assertThatThrownBy(() -> RecordType.bridge(Two.class, ROW(FIELD("a", STRING()))))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("'b'")
@@ -113,7 +113,7 @@ class RecordTypeTest {
   }
 
   @Test
-  void rejectsColumnsOutOfComponentOrder() {
+  void givenColumnsOutOfComponentOrder_whenBridging_thenRejected() {
     assertThatThrownBy(
             () -> RecordType.bridge(Two.class, ROW(FIELD("b", STRING()), FIELD("a", STRING()))))
         .isInstanceOf(ValidationException.class)
@@ -122,7 +122,7 @@ class RecordTypeTest {
   }
 
   @Test
-  void rejectsAnIncompatibleColumnType() {
+  void givenIncompatibleColumnType_whenBridging_thenRejected() {
     assertThatThrownBy(() -> RecordType.bridge(Money.class, ROW(FIELD("amount", STRING()))))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("'amount'")

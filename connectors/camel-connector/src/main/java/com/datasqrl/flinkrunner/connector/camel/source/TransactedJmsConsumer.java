@@ -101,6 +101,14 @@ final class TransactedJmsConsumer implements AutoCloseable {
   }
 
   /**
+   * Called on the mailbox thread when a checkpoint is aborted. Its messages now wait for the next
+   * checkpoint, whose snapshot pauses again, so receiving goes on until then.
+   */
+  void checkpointAborted() {
+    pauseRequested = false;
+  }
+
+  /**
    * Whether the fetcher should hold off receiving, so that the messages received so far can be
    * acknowledged and committed. A message that arrives in a receive already under way only puts the
    * commit off to the next checkpoint.
@@ -114,7 +122,8 @@ final class TransactedJmsConsumer implements AutoCloseable {
 
   /**
    * Counts exchanges that a completed checkpoint covers, and commits once every received message is
-   * among them. Called on the acker thread, where an exception would take the task manager down.
+   * among them. A failed commit is logged, and the broker delivers the messages again. Called on
+   * the acker thread; the runtime handles an {@link Error}.
    */
   void acknowledged(int exchanges) {
     sessionLock.lock();

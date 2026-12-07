@@ -141,13 +141,10 @@ final class RecordType {
   }
 
   private static Class<?> rawClass(Type type) {
-    if (type instanceof Class<?> plain) {
-      return plain;
-    }
-    if (type instanceof ParameterizedType parameterized) {
-      return (Class<?>) parameterized.getRawType();
-    }
-    throw new ValidationException("Unsupported record component type " + type.getTypeName());
+    return JavaTypes.rawClass(type)
+        .orElseThrow(
+            () ->
+                new ValidationException("Unsupported record component type " + type.getTypeName()));
   }
 
   private static Type typeArgument(Type type, int index) {

@@ -32,19 +32,19 @@ class CamelClasspathTest {
   @TempDir Path dir;
 
   @Test
-  void schemeIsThePartBeforeTheFirstColon() {
+  void givenEndpointUri_whenReadingScheme_thenPartBeforeFirstColon() {
     assertThat(CamelClasspath.scheme("aws2-sqs://orders?region=us-west-2")).contains("aws2-sqs");
     assertThat(CamelClasspath.scheme("file:/data/in?include=.*\\.csv")).contains("file");
     assertThat(CamelClasspath.scheme("jms:queue:shipments")).contains("jms");
   }
 
   @Test
-  void schemeFromAPlaceholderIsUnknownUntilCamelResolvesIt() {
+  void givenPlaceholderScheme_whenReadingScheme_thenUnknownUntilCamelResolvesIt() {
     assertThat(CamelClasspath.scheme("{{env:SCHEME}}:queue")).isEmpty();
   }
 
   @Test
-  void findsAComponentByItsDescriptor() {
+  void givenClasspath_whenCheckingComponent_thenFoundByItsDescriptor() {
     ClassLoader classpath = getClass().getClassLoader();
 
     assertThat(CamelClasspath.hasComponent("file", classpath)).isTrue();
@@ -53,17 +53,18 @@ class CamelClasspathTest {
   }
 
   @Test
-  void camelVersionIsTheOneTheConnectorWasBuiltWith() {
+  void givenConnectorsOwnCamel_whenReadingCamelVersion_thenVersionConnectorWasBuiltWith() {
     assertThat(CamelClasspath.CAMEL_VERSION).isEqualTo(new DefaultCamelContext().getVersion());
   }
 
   @Test
-  void otherCamelVersionsIsEmptyForTheConnectorsOwnCamel() {
+  void givenConnectorsOwnCamel_whenListingOtherCamelVersions_thenEmpty() {
     assertThat(CamelClasspath.otherCamelVersions(getClass().getClassLoader())).isEmpty();
   }
 
   @Test
-  void otherCamelVersionsListsCamelJarsOfAnotherVersion() throws IOException {
+  void givenCamelJarOfAnotherVersion_whenListingOtherCamelVersions_thenJarIsListed()
+      throws IOException {
     Path fake = camelJar("camel-fake-1.0.0.jar", "Camel :: Fake", "1.0.0");
     Path same = camelJar("camel-same.jar", "Camel :: Same", CamelClasspath.CAMEL_VERSION);
     Path other = camelJar("not-camel-1.0.0.jar", "Something Else", "1.0.0");
@@ -77,7 +78,7 @@ class CamelClasspathTest {
   }
 
   @Test
-  void missingComponentNamesWhatNeedsItAndTheVersionToAdd() {
+  void givenMissingComponent_whenDescribing_thenNamesWhatNeedsItAndVersionToAdd() {
     assertThat(CamelClasspath.missingComponent("jms", "Camel source 'a.B'"))
         .contains("Camel component 'jms', needed by Camel source 'a.B'")
         .contains(CamelClasspath.CAMEL_VERSION);

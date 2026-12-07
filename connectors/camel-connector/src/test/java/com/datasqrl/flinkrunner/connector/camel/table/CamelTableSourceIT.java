@@ -17,8 +17,8 @@ package com.datasqrl.flinkrunner.connector.camel.table;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
 import static org.assertj.core.api.Assertions.tuple;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
 import com.datasqrl.flinkrunner.camel.Bind;
@@ -107,7 +107,7 @@ class CamelTableSourceIT {
   // --- ack mode
 
   @Test
-  void ackTableReadsRecordsAndMetadata() throws Exception {
+  void givenAckTable_whenQuerying_thenRecordsAndMetadataAreRead() throws Exception {
     writeJson("a", "{\"id\": 1, \"name\": \"alice\"}");
     writeJson("b", "{\"id\": 2, \"name\": \"bob\"}");
     StreamTableEnvironment tEnv = streamingTableEnv();
@@ -140,7 +140,7 @@ class CamelTableSourceIT {
 
   @Test
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void boundedAckTableFailsWhileItsEndpointFails() {
+  void givenBoundedAckTable_whenItsEndpointKeepsFailing_thenTheJobFails() {
     JsonInbox.endpoint =
         "file:" + dir.resolve("missing") + "?autoCreate=false&directoryMustExist=true&delay=10";
     TableEnvironment tEnv = failingTableEnv();
@@ -155,7 +155,7 @@ class CamelTableSourceIT {
 
   @Test
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void boundedAckTableFinishesOnceItsEndpointRecovers() throws Exception {
+  void givenBoundedAckTable_whenItsEndpointRecovers_thenTheJobFinishes() throws Exception {
     Path inbox = dir.resolve("inbox");
     Path staged = Files.createDirectory(dir.resolve("staged"));
     Files.writeString(staged.resolve("a.json"), "{\"id\": 1, \"name\": \"alice\"}");
@@ -182,7 +182,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void ackTableAcknowledgesRecordsThatFailToMap() throws Exception {
+  void givenAckTable_whenARecordFailsToMap_thenItIsAcknowledged() throws Exception {
     writeJson("good", "{\"id\": 1}");
     writeJson("bad", "not json");
     StreamTableEnvironment tEnv = streamingTableEnv();
@@ -193,7 +193,20 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void emitsAWatermarkAfterEachPoll() throws Exception {
+  void givenFailHandler_whenRecordFailsToMap_thenJobFailsAndTheMessageStays() throws Exception {
+    writeJson("bad", "not json");
+    TableEnvironment tEnv = failingTableEnv();
+    tEnv.executeSql(
+        "CREATE TABLE people (id INT, name STRING) WITH ("
+            + ackOptions()
+            + ", 'scan.record-failure.handler' = 'fail')");
+
+    assertJobFails(tEnv, "SELECT id, name FROM people", "Failed to map exchange");
+    assertThat(dir.resolve("bad.json")).exists();
+  }
+
+  @Test
+  void givenSourceWatermark_whenPolling_thenAWatermarkFollowsEachPoll() throws Exception {
     StreamTableEnvironment tEnv = streamingTableEnv();
     tEnv.executeSql(
         "CREATE TABLE people ("
@@ -215,19 +228,24 @@ class CamelTableSourceIT {
             .collect()) {
       Row first = results.next();
       assertThat(first.getField(0)).isEqualTo(1);
-      assertThat(first.getField(2)).as("no poll had completed before the first record").isNull();
+      Instant firstPoll = (Instant) first.getField(1);
+      assertThat(first.getField(2))
+          .as("the watermark the first poll started with")
+          .isEqualTo(firstPoll.minusMillis(1));
 
       writeJson("second", "{\"id\": 2}");
       Row second = results.next();
       assertThat(second.getField(0)).isEqualTo(2);
-      Instant firstPoll = (Instant) first.getField(1);
-      assertThat((Instant) second.getField(1)).isAfter(firstPoll);
-      assertThat(second.getField(2)).as("the first poll's watermark").isEqualTo(firstPoll);
+      Instant secondPoll = (Instant) second.getField(1);
+      assertThat(secondPoll).isAfter(firstPoll);
+      assertThat(second.getField(2))
+          .as("past the first poll, and just below the second")
+          .isEqualTo(secondPoll.minusMillis(1));
     }
   }
 
   @Test
-  void ackTableRejectsBatchMode() {
+  void givenAckTable_whenPlanningInBatchMode_thenRejected() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inBatchMode());
     tEnv.executeSql("CREATE TABLE people (id INT, name STRING) WITH (" + ackOptions() + ")");
 
@@ -235,7 +253,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void requiresSourceClass() {
+  void givenNoSourceClass_whenPlanning_thenRejected() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql("CREATE TABLE people (id INT, name STRING) WITH ('connector' = 'camel')");
 
@@ -243,7 +261,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void componentOptionsReachTheComponent() throws Exception {
+  void givenComponentOptions_whenQuerying_thenTheyReachTheComponent() throws Exception {
     StreamTableEnvironment tEnv = streamingTableEnv();
     tEnv.executeSql(
         "CREATE TABLE ticks (counter STRING) WITH ("
@@ -264,7 +282,7 @@ class CamelTableSourceIT {
   // --- cursor mode
 
   @Test
-  void cursorTableReadsEveryPage() throws Exception {
+  void givenCursorTable_whenQuerying_thenEveryPageIsRead() throws Exception {
     startApi();
     StreamTableEnvironment tEnv = streamingTableEnv();
     tEnv.executeSql(
@@ -279,7 +297,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void cursorStartReplacesTheInitialPosition() throws Exception {
+  void givenCursorStart_whenQuerying_thenItReplacesTheInitialPosition() throws Exception {
     startApi();
     StreamTableEnvironment tEnv = streamingTableEnv();
     tEnv.executeSql(
@@ -294,7 +312,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsACursorStartThatDoesNotParse() throws Exception {
+  void givenCursorStartThatDoesNotParse_whenPlanning_thenRejected() throws Exception {
     startApi();
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
@@ -307,7 +325,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsAnOptionOfAnotherMode() throws Exception {
+  void givenOptionOfAnotherMode_whenPlanning_thenRejected() throws Exception {
     startApi();
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
@@ -325,7 +343,7 @@ class CamelTableSourceIT {
   // --- the job's classpath
 
   @Test
-  void rejectsAnEndpointWhoseComponentIsMissing() {
+  void givenEndpointWhoseComponentIsMissing_whenPlanning_thenRejected() {
     JsonInbox.endpoint = "nosuch:queue";
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql("CREATE TABLE people (id INT, name STRING) WITH (" + ackOptions() + ")");
@@ -334,7 +352,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsAFileLocationWhoseComponentIsMissing() {
+  void givenFileLocationWhoseComponentIsMissing_whenPlanning_thenRejected() {
     CsvFiles.location = "nosuch:" + dir;
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql("CREATE TABLE lines (id STRING) WITH (" + fileOptions(CsvFiles.class) + ")");
@@ -343,7 +361,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsComponentOptionsOfAMissingComponent() {
+  void givenComponentOptionsOfAMissingComponent_whenPlanning_thenRejected() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
         "CREATE TABLE items (id BIGINT, ts BIGINT) WITH ("
@@ -354,7 +372,49 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void acceptsAComponentTheSourceBinds() {
+  void givenComponentOptionWithoutOptionName_whenPlanning_thenRejected() {
+    TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    tEnv.executeSql(
+        "CREATE TABLE items (id BIGINT, ts BIGINT) WITH ("
+            + cursorOptions()
+            + ", 'camel.component.http' = 'x')");
+
+    assertPlanningFails(
+        tEnv,
+        "SELECT id FROM items",
+        ValidationException.class,
+        "must be 'camel.component.<component>.<option>'");
+  }
+
+  @Test
+  void givenSourceBindingOneNameTwice_whenPlanning_thenRejected() {
+    TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    tEnv.executeSql(
+        "CREATE TABLE numbers (n STRING) WITH ('connector' = 'camel', 'source.class' = '"
+            + BoundTwice.class.getName()
+            + "')");
+
+    assertPlanningFails(
+        tEnv,
+        "SELECT n FROM numbers",
+        ValidationException.class,
+        "@Bind(\"pushing\") is on more than one method");
+  }
+
+  @Test
+  void givenBindMethodWithArguments_whenPlanning_thenRejected() {
+    TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    tEnv.executeSql(
+        "CREATE TABLE numbers (n STRING) WITH ('connector' = 'camel', 'source.class' = '"
+            + BoundWithArguments.class.getName()
+            + "')");
+
+    assertPlanningFails(
+        tEnv, "SELECT n FROM numbers", ValidationException.class, "must take no arguments");
+  }
+
+  @Test
+  void givenComponentTheSourceBinds_whenPlanning_thenAccepted() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
         "CREATE TABLE numbers (n STRING) WITH ('connector' = 'camel', 'source.class' = '"
@@ -365,7 +425,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsCamelJarsOfAnotherVersion() throws Exception {
+  void givenCamelJarOfAnotherVersion_whenPlanning_thenRejected() throws Exception {
     Path jar = FakeCamelJar.write(dir, "camel-fake-1.0.0.jar", "Camel :: Fake", "1.0.0");
     try (URLClassLoader classpath =
         new URLClassLoader(new URL[] {jar.toUri().toURL()}, getClass().getClassLoader())) {
@@ -384,7 +444,7 @@ class CamelTableSourceIT {
 
   @Test
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void cursorRequestToAMissingComponentFailsWithoutRetries() {
+  void givenCursorRequestToAMissingComponent_whenRunning_thenFailsWithoutRetries() {
     PagedApi.url = "nosuch:items";
     TableEnvironment tEnv = failingTableEnv();
     tEnv.executeSql(
@@ -399,7 +459,7 @@ class CamelTableSourceIT {
 
   @Test
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-  void endpointWhosePlaceholderNamesAMissingComponentFailsWithoutRetries() {
+  void givenEndpointPlaceholderNamingAMissingComponent_whenRunning_thenFailsWithoutRetries() {
     System.setProperty(SCHEME_PROPERTY, "nosuch");
     try {
       JsonInbox.endpoint = "{{sys:" + SCHEME_PROPERTY + "}}:queue";
@@ -413,7 +473,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsMetadataOfAnotherMode() throws Exception {
+  void givenMetadataOfAnotherMode_whenPlanning_thenRejected() throws Exception {
     startApi();
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
@@ -425,7 +485,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsAColumnTheRecordLacks() throws Exception {
+  void givenColumnTheRecordLacks_whenPlanning_thenRejected() throws Exception {
     startApi();
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
@@ -435,7 +495,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsAPrimaryKey() throws Exception {
+  void givenPrimaryKey_whenPlanning_thenRejected() throws Exception {
     startApi();
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
@@ -449,7 +509,7 @@ class CamelTableSourceIT {
   // --- file mode
 
   @Test
-  void fileTableExposesFileAndRow() throws Exception {
+  void givenFileTable_whenQuerying_thenFileAndRowMetadataAreExposed() throws Exception {
     Files.writeString(dir.resolve("a.csv"), "x\ny\n");
     Files.writeString(dir.resolve("b.csv"), "z\n");
     StreamTableEnvironment tEnv = streamingTableEnv();
@@ -468,7 +528,7 @@ class CamelTableSourceIT {
 
   @Test
   @Timeout(60)
-  void pollCronSchedulesPolls() throws Exception {
+  void givenPollCron_whenQuerying_thenPollsFollowTheSchedule() throws Exception {
     Files.writeString(dir.resolve("a.csv"), "x\n");
     StreamTableEnvironment tEnv = streamingTableEnv();
     // With the default 5 minute interval, the second poll would come too late for the test.
@@ -486,7 +546,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsPollCronTogetherWithPollInterval() {
+  void givenPollCronAndPollInterval_whenPlanning_thenRejected() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
         "CREATE TABLE lines (id STRING) WITH ("
@@ -497,7 +557,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void rejectsAnInvalidPollCron() {
+  void givenInvalidPollCron_whenPlanning_thenRejected() {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
     tEnv.executeSql(
         "CREATE TABLE lines (id STRING) WITH ("
@@ -509,7 +569,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void cursorAndFileTablesFinishInBatchMode() throws Exception {
+  void givenCursorAndFileTables_whenQueryingInBatchMode_thenTheyFinish() throws Exception {
     startApi();
     Files.writeString(dir.resolve("a.csv"), "x\n");
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inBatchMode());
@@ -523,7 +583,7 @@ class CamelTableSourceIT {
   }
 
   @Test
-  void mapsEveryDocumentedTypeAndNulls() throws Exception {
+  void givenEveryDocumentedTypeAndNulls_whenQuerying_thenAllAreMapped() throws Exception {
     Files.writeString(dir.resolve("records.txt"), "full\nnulls\n");
     StreamTableEnvironment tEnv = streamingTableEnv();
     tEnv.executeSql(
@@ -655,6 +715,47 @@ class CamelTableSourceIT {
   public static final class BoundComponent implements AckSource<Numbered> {
     @Bind("pushing")
     public Component pushing() {
+      return new PushingComponent();
+    }
+
+    @Override
+    public String endpoint() {
+      return "pushing:numbers";
+    }
+
+    @Override
+    public Numbered map(Exchange exchange) {
+      return new Numbered(exchange.getMessage().getBody(String.class));
+    }
+  }
+
+  /** Binds the same name with two methods. */
+  public static final class BoundTwice implements AckSource<Numbered> {
+    @Bind("pushing")
+    public Component pushing() {
+      return new PushingComponent();
+    }
+
+    @Bind("pushing")
+    public Component pushingAgain() {
+      return new PushingComponent();
+    }
+
+    @Override
+    public String endpoint() {
+      return "pushing:numbers";
+    }
+
+    @Override
+    public Numbered map(Exchange exchange) {
+      return new Numbered(exchange.getMessage().getBody(String.class));
+    }
+  }
+
+  /** Has a bind method that takes an argument, which nothing could supply. */
+  public static final class BoundWithArguments implements AckSource<Numbered> {
+    @Bind("pushing")
+    public Component pushing(String name) {
       return new PushingComponent();
     }
 

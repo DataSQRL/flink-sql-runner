@@ -15,9 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.file;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.datasqrl.flinkrunner.camel.FileSource;
 import com.datasqrl.flinkrunner.connector.camel.source.FailOnceAfterCheckpoint;
@@ -60,10 +59,14 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class CamelFileSourceIT {
 
+  private static final Duration QUIET_BEFORE_FIRST_FILE = Duration.ofSeconds(1);
+  private static final Duration BETWEEN_FILES = Duration.ofMillis(800);
+
   @TempDir Path dir;
 
   @Test
-  void readsEachNewVersionOnceWithItsOwnTimestampAndLeavesFilesInPlace() throws Exception {
+  void givenNewFileVersions_whenPolling_thenEachIsReadOnceWithItsOwnTimestampAndFilesStay()
+      throws Exception {
     writeFile("a.txt", "a1", "a2");
     writeFile("b.txt", "b1");
     Thread writer =
@@ -85,28 +88,29 @@ class CamelFileSourceIT {
             seen -> values(seen).contains("a.txt:a3") && values(seen).contains("c.txt:c1"));
 
     // Polls in between saw the same versions and read nothing again.
-    assertEquals(List.of("a.txt:a1", "a.txt:a2", "b.txt:b1"), values(polled).subList(0, 3));
-    assertEquals(
-        List.of("a.txt:a1", "a.txt:a2", "a.txt:a3", "c.txt:c1"),
-        values(polled).subList(3, polled.size()).stream().sorted().toList());
+    assertThat(values(polled).subList(0, 3)).containsExactly("a.txt:a1", "a.txt:a2", "b.txt:b1");
+    assertThat(values(polled).subList(3, polled.size()).stream().sorted().toList())
+        .containsExactly("a.txt:a1", "a.txt:a2", "a.txt:a3", "c.txt:c1");
     Map<String, Set<Long>> unitsByFile = timestampsByFile(polled);
     // a.txt was read twice, each time as its own unit.
-    assertEquals(2, unitsByFile.get("a.txt").size(), "" + unitsByFile);
-    assertEquals(1, unitsByFile.get("b.txt").size());
-    assertEquals(4, timestamps(polled).size(), "one timestamp per unit: " + polled);
-    // Each unit's watermark comes before the next unit's first row.
+    assertThat(unitsByFile.get("a.txt")).as("" + unitsByFile).hasSize(2);
+    assertThat(unitsByFile.get("b.txt")).hasSize(1);
+    assertThat(timestamps(polled)).as("one timestamp per unit: " + polled).hasSize(4);
+    // Each unit's watermark comes before the next unit's first row, and no row is late.
     long previousT = Long.MIN_VALUE;
     for (Polled record : polled) {
       if (record.timestamp() != previousT && previousT != Long.MIN_VALUE) {
-        assertEquals(previousT, record.watermark(), "" + polled);
+        assertThat(record.watermark())
+            .as("%s of %s", record, polled)
+            .isBetween(previousT, record.timestamp() - 1);
       }
       previousT = record.timestamp();
     }
-    assertEquals(Set.of("a.txt", "b.txt", "c.txt"), filesIn(dir));
+    assertThat(filesIn(dir)).containsExactlyInAnyOrder("a.txt", "b.txt", "c.txt");
   }
 
   @Test
-  void converterSeesTheFileAndRowOfEveryRecord() throws Exception {
+  void givenConverter_whenReadingAFile_thenItSeesTheFileAndRowOfEveryRecord() throws Exception {
     writeFile("a.txt", "x", "skip", "y");
 
     List<Polled> polled =
@@ -126,11 +130,12 @@ class CamelFileSourceIT {
             null,
             seen -> false);
 
-    assertEquals(List.of("a.txt:1:x", "a.txt:3:y"), values(polled));
+    assertThat(values(polled)).containsExactly("a.txt:1:x", "a.txt:3:y");
   }
 
   @Test
-  void restoreRereadsAHalfEmittedFileFromTheStartWithTheSameTimestamp() throws Exception {
+  void givenHalfEmittedFile_whenRestoring_thenRereadFromTheStartWithTheSameTimestamp()
+      throws Exception {
     writeFile("big.txt", IntStream.range(0, 2_000).mapToObj(i -> "row" + i).toArray(String[]::new));
     writeFile("small.txt", "s1");
     FailOnceAfterCheckpoint.reset();
@@ -147,22 +152,24 @@ class CamelFileSourceIT {
             stream -> stream.map(new FailOnceAfterCheckpoint<>(600, 1)),
             seen -> false);
 
-    assertTrue(FailOnceAfterCheckpoint.failed());
+    assertThat(FailOnceAfterCheckpoint.failed()).isTrue();
     Set<String> expected = new TreeSet<>();
     IntStream.range(0, 2_000).forEach(i -> expected.add("big.txt:row" + i));
     expected.add("small.txt:s1");
-    assertEquals(expected, new TreeSet<>(values(polled)));
+    assertThat(new TreeSet<>(values(polled))).isEqualTo(expected);
     Map<String, Set<Long>> unitsByFile = timestampsByFile(polled);
-    assertEquals(
-        1, unitsByFile.get("big.txt").size(), "re-read with a new timestamp: " + unitsByFile);
-    assertTrue(
-        unitsByFile.get("small.txt").iterator().next()
-            > unitsByFile.get("big.txt").iterator().next());
-    assertTrue(polled.size() > expected.size(), "nothing was re-read: " + polled.size());
+    assertThat(unitsByFile.get("big.txt"))
+        .as("re-read with a new timestamp: " + unitsByFile)
+        .hasSize(1);
+    assertThat(unitsByFile.get("small.txt").iterator().next())
+        .isGreaterThan(unitsByFile.get("big.txt").iterator().next());
+    assertThat(polled)
+        .as("nothing was re-read: " + polled.size())
+        .hasSizeGreaterThan(expected.size());
   }
 
   @Test
-  void listingUnitRereadsEveryFileWhenTheListingChanges() throws Exception {
+  void givenListingUnit_whenTheListingChanges_thenEveryFileIsReadAgain() throws Exception {
     writeFile("part-1.csv", "p1");
     writeFile("part-2.csv", "p2");
     Thread writer = afterRecords(2, () -> writeFile("part-3.csv", "p3"));
@@ -181,19 +188,21 @@ class CamelFileSourceIT {
     for (Polled record : polled) {
       byUnit.computeIfAbsent(record.timestamp(), t -> new TreeSet<>()).add(record.value());
     }
-    assertEquals(
-        List.of(
-            Set.of("part-1.csv:p1", "part-2.csv:p2"),
-            Set.of("part-1.csv:p1", "part-2.csv:p2", "part-3.csv:p3")),
-        new ArrayList<>(byUnit.values()));
+    assertThat(new ArrayList<>(byUnit.values()))
+        .isEqualTo(
+            List.of(
+                Set.of("part-1.csv:p1", "part-2.csv:p2"),
+                Set.of("part-1.csv:p1", "part-2.csv:p2", "part-3.csv:p3")));
     long firstUnit = byUnit.keySet().iterator().next();
     polled.stream()
         .filter(record -> record.timestamp() != firstUnit)
-        .forEach(record -> assertEquals(firstUnit, record.watermark()));
+        .forEach(
+            record -> assertThat(record.watermark()).isBetween(firstUnit, record.timestamp() - 1));
   }
 
   @Test
-  void holdsBackAFileUntilItsTriggerFileExists() throws Exception {
+  void givenFileWithoutItsTriggerFile_whenPolling_thenHeldBackUntilTheTriggerExists()
+      throws Exception {
     writeFile("gl.dat", "posting");
     AtomicReference<Long> triggeredAt = new AtomicReference<>();
     Thread trigger =
@@ -212,18 +221,18 @@ class CamelFileSourceIT {
             trigger,
             seen -> !seen.isEmpty());
 
-    assertEquals(List.of("gl.dat:posting"), values(polled));
-    assertTrue(polled.get(0).timestamp() >= triggeredAt.get(), "read before its trigger file");
+    assertThat(values(polled)).containsExactly("gl.dat:posting");
+    assertThat(polled.get(0).timestamp())
+        .as("read before its trigger file")
+        .isGreaterThanOrEqualTo(triggeredAt.get());
   }
 
   @Test
-  void failsWhenAUnitShrinksBelowTheMinRowRatio() throws Exception {
+  void givenMinRowRatio_whenAUnitShrinksBelowIt_thenFails() throws Exception {
     writeFile("2026-10-01.csv", "r1", "r2", "r3", "r4", "r5");
     writeFile("2026-10-02.csv", "r1");
 
-    Exception e =
-        assertThrows(
-            Exception.class,
+    assertThatThrownBy(
             () ->
                 run(
                     builder("file:" + dir)
@@ -231,29 +240,34 @@ class CamelFileSourceIT {
                         .minRowRatio(0.5)
                         .bounded(true),
                     null,
-                    seen -> false));
-    assertTrue(
-        ExceptionUtils.findThrowableWithMessage(
-                e, "has 1 rows, fewer than 0.5 of the previous unit's 5")
-            .isPresent(),
-        ExceptionUtils.stringifyException(e));
+                    seen -> false))
+        .isInstanceOf(Exception.class)
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(
+                            e, "has 1 rows, fewer than 0.5 of the previous unit's 5"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
   }
 
   @Test
-  void rejectsEndpointsThatWouldModifyTheLocation() {
-    Exception e =
-        assertThrows(
-            Exception.class,
-            () -> run(builder("file:" + dir + "?delete=true").bounded(true), null, seen -> false));
-    assertTrue(
-        ExceptionUtils.findThrowableWithMessage(e, "never modifies the source location")
-            .isPresent(),
-        ExceptionUtils.stringifyException(e));
+  void givenEndpointThatWouldModifyTheLocation_whenRunning_thenRejected() {
+    assertThatThrownBy(
+            () -> run(builder("file:" + dir + "?delete=true").bounded(true), null, seen -> false))
+        .isInstanceOf(Exception.class)
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(
+                            e, "never modifies the source location"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
   }
 
   /** In ack mode, SFTP delivered a file waiting for its ack again on every poll. */
   @Test
-  void sftpReadsEachFileOnce() throws Exception {
+  void givenSftpLocation_whenPolling_thenEachFileIsReadOnce() throws Exception {
     Path root = Files.createDirectories(dir.resolve("sftp"));
     Path inbox = Files.createDirectories(root.resolve("inbox"));
     SshServer sftp = SshServer.setUpDefaultServer();
@@ -288,15 +302,15 @@ class CamelFileSourceIT {
               writer,
               seen -> values(seen).contains("z.txt:z1"));
 
-      assertEquals(List.of("a.txt:a1", "a.txt:a2", "b.txt:b1", "z.txt:z1"), values(polled));
-      assertEquals(Set.of("a.txt", "b.txt", "z.txt"), filesIn(inbox));
+      assertThat(values(polled)).containsExactly("a.txt:a1", "a.txt:a2", "b.txt:b1", "z.txt:z1");
+      assertThat(filesIn(inbox)).containsExactlyInAnyOrder("a.txt", "b.txt", "z.txt");
     } finally {
       sftp.stop();
     }
   }
 
   @Test
-  void urlIsReadAgainOnlyWhenItsContentChanges() throws Exception {
+  void givenUrl_whenPolling_thenReadAgainOnlyWhenItsContentChanges() throws Exception {
     AtomicReference<String> content = new AtomicReference<>("v1-a\nv1-b\n");
     AtomicReference<String> etag = new AtomicReference<>("\"1\"");
     AtomicInteger notModified = new AtomicInteger();
@@ -332,32 +346,104 @@ class CamelFileSourceIT {
               publisher,
               seen -> values(seen).contains("/sdn.csv:v2-a"));
 
-      assertEquals(List.of("/sdn.csv:v1-a", "/sdn.csv:v1-b", "/sdn.csv:v2-a"), values(polled));
-      assertTrue(notModified.get() >= 4);
+      assertThat(values(polled)).containsExactly("/sdn.csv:v1-a", "/sdn.csv:v1-b", "/sdn.csv:v2-a");
+      assertThat(notModified.get()).isGreaterThanOrEqualTo(4);
     }
   }
 
   @Test
-  void splitStateEvictsVersionsNoListingHasContainedForTheRetention() throws Exception {
-    FileSplitState state = new FileSplitState(FileSplit.initial());
+  void givenUrlContentThatChangesBack_whenPolling_thenEarlierContentIsReadAgain() throws Exception {
+    AtomicReference<String> content = new AtomicReference<>("a\n");
+    try (TestHttpServer server =
+        new TestHttpServer(
+            "/doc", request -> new TestHttpServer.Response(200, content.get(), Map.of()))) {
+      Thread publisher =
+          afterRecords(
+              1,
+              () -> {
+                content.set("b\n");
+                awaitCollected(2);
+                content.set("a\n");
+                awaitCollected(3);
+                content.set("c\n");
+              });
+
+      List<Polled> polled =
+          run(
+              builder(server.url("/doc")).pollInterval(Duration.ofMillis(50)),
+              publisher,
+              seen -> values(seen).contains("/doc:c"));
+
+      assertThat(values(polled)).containsExactly("/doc:a", "/doc:b", "/doc:a", "/doc:c");
+    }
+  }
+
+  @Test
+  void givenSecondInput_whenReadingWithWatermarks_thenIdleBetweenPollsAndNoRowIsLate()
+      throws Exception {
+    Thread writer =
+        new Thread(
+            () -> {
+              sleep(QUIET_BEFORE_FIRST_FILE.toMillis());
+              writeFile("a.txt", "a1", "a2");
+              sleep(BETWEEN_FILES.toMillis());
+              writeFile("b.txt", "b1");
+            });
+    writer.setDaemon(true);
+    writer.start();
+
+    List<Polled> seen =
+        PolledRecords.collectBesideClock(
+            env(new Configuration()),
+            CamelFileSource.builder(new SlowLines("file:" + dir + "?readLockCheckInterval=20"))
+                .fetchTimeout(Duration.ofMillis(100))
+                .pollInterval(Duration.ofMillis(50))
+                .pollWatermarks(true)
+                .build(),
+            all -> values(PolledRecords.records(all)).contains("b1"));
+
+    assertThat(PolledRecords.ticksBeforeFirstRecord(seen))
+        .as("the operator's watermark while the location had nothing new")
+        .anyMatch(tick -> tick.watermark() > Long.MIN_VALUE);
+    List<Polled> records = PolledRecords.records(seen);
+    assertThat(records).as("records behind the operator's watermark").noneMatch(Polled::isLate);
+    assertThat(timestamps(records)).as("units with records").hasSize(2);
+  }
+
+  @Test
+  void givenSeenSetOfLatestUnitOnly_whenUnitIsRead_thenEarlierVersionsAreForgotten() {
+    SeenSet seen = new SeenSet(Map.of(), true);
+
+    seen.unitRead(Set.of("doc@sha256:a"), 1_000);
+    seen.unitRead(Set.of("doc@sha256:b"), 2_000);
+
+    assertThat(seen.versions()).containsExactly("doc@sha256:b");
+    assertThat(seen.contains("doc@sha256:a")).isFalse();
+  }
+
+  @Test
+  void givenVersionNoListingContains_whenTheRetentionPasses_thenSplitStateEvictsIt()
+      throws Exception {
+    FileSplitState state = new FileSplitState(FileSplit.initial(), false);
     state.unitStarted(1_000, "a@1@1");
-    state.fileCompleted(1_000, "a@1@1", 3, 10_000);
+    state.unitCompleted(1_000, Set.of("a@1@1"), 3, 10_000);
     state.unitStarted(1_001, "b@1@1");
-    state.fileCompleted(1_001, "b@1@1", 3, 10_000);
+    state.unitCompleted(1_001, Set.of("b@1@1"), 3, 10_000);
     state.unitStarted(1_002, "c@1@1");
 
     // b is still listed; a isn't, and goes once the retention has passed.
     state.listed(Set.of("b@1@1"), 15_000, 10_000);
-    assertEquals(Set.of("a@1@1", "b@1@1"), state.toSplit().seen().keySet());
+    assertThat(state.toSplit().seen().keySet()).containsExactlyInAnyOrder("a@1@1", "b@1@1");
     state.listed(Set.of("b@1@1"), 21_000, 10_000);
-    assertEquals(Set.of("b@1@1"), state.toSplit().seen().keySet());
+    assertThat(state.toSplit().seen().keySet()).containsExactly("b@1@1");
 
     FileSplit split = state.toSplit();
-    assertEquals(1_002, split.unitT());
-    assertEquals("c@1@1", split.unitKey());
-    assertEquals(
-        split,
-        FileSplitSerializer.INSTANCE.deserialize(1, FileSplitSerializer.INSTANCE.serialize(split)));
+    assertThat(split.unitT()).isEqualTo(1_002);
+    assertThat(split.unitKey()).isEqualTo("c@1@1");
+    assertThat(
+            FileSplitSerializer.INSTANCE.deserialize(
+                1, FileSplitSerializer.INSTANCE.serialize(split)))
+        .isEqualTo(split);
   }
 
   // --- fixtures
@@ -382,6 +468,35 @@ class CamelFileSourceIT {
       String name = file.getMessage().getHeader(Exchange.FILE_NAME, String.class);
       String prefix = name.replaceFirst("^https?://[^/]+", "") + ":";
       return file.getMessage().getBody(String.class).lines().map(line -> prefix + line).toList();
+    }
+
+    @Override
+    public String map(String line) {
+      return line;
+    }
+  }
+
+  /**
+   * Every line of a file is a record. Parsing takes longer than the second input's watermark trails
+   * the wall clock, as a download would.
+   */
+  static final class SlowLines implements FileSource<String, String> {
+
+    private final String location;
+
+    SlowLines(String location) {
+      this.location = location;
+    }
+
+    @Override
+    public String location() {
+      return location;
+    }
+
+    @Override
+    public Iterable<String> records(Exchange file) throws InterruptedException {
+      Thread.sleep(3 * PolledRecords.CLOCK_LAG.toMillis());
+      return file.getMessage().getBody(String.class).lines().toList();
     }
 
     @Override
@@ -439,12 +554,16 @@ class CamelFileSourceIT {
   private static Thread afterRecords(int count, Runnable action) {
     return new Thread(
         () -> {
-          long deadline = System.currentTimeMillis() + 60_000;
-          while (PolledRecords.collectedSoFar() < count && System.currentTimeMillis() < deadline) {
-            sleep(20);
-          }
+          awaitCollected(count);
           action.run();
         });
+  }
+
+  private static void awaitCollected(int count) {
+    long deadline = System.currentTimeMillis() + 60_000;
+    while (PolledRecords.collectedSoFar() < count && System.currentTimeMillis() < deadline) {
+      sleep(20);
+    }
   }
 
   private void writeFile(String name, String... lines) {

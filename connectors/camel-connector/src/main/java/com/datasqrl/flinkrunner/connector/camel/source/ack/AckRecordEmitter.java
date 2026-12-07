@@ -15,7 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
-import org.apache.flink.api.common.eventtime.Watermark;
+import com.datasqrl.flinkrunner.connector.camel.source.polling.UnitWatermarks;
 import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
@@ -23,35 +23,35 @@ import org.apache.flink.connector.base.source.reader.RecordEmitter;
  * Emits mapped values and hands every exchange, emitted or dropped, to {@link PendingAcks}. Runs on
  * the mailbox thread, so the next snapshot covers exactly what was emitted before it.
  *
- * <p>Records carry their poll timestamp. When the fetcher marks the end of a poll, the emitter
- * emits a watermark at that timestamp and marks the output idle until the next poll's first record,
- * so a quiet endpoint never holds back downstream event time.
+ * <p>Records carry their poll's timestamp, and a poll is a unit of {@link UnitWatermarks}.
  */
 final class AckRecordEmitter<OUT> implements RecordEmitter<AckRecord<OUT>, OUT, AckSplit> {
 
   private final PendingAcks pendingAcks;
-  private boolean idle;
+  private final UnitWatermarks watermarks;
 
-  AckRecordEmitter(PendingAcks pendingAcks) {
+  AckRecordEmitter(PendingAcks pendingAcks, boolean pollWatermarks) {
     this.pendingAcks = pendingAcks;
+    this.watermarks = new UnitWatermarks(pollWatermarks);
   }
 
   @Override
   public void emitRecord(AckRecord<OUT> record, SourceOutput<OUT> output, AckSplit split) {
-    if (record.isEndOfPoll()) {
-      // Every record of the poll was stamped with this timestamp and emitted before it.
-      output.emitWatermark(new Watermark(record.timestamp()));
-      output.markIdle();
-      idle = true;
-      return;
+    switch (record.kind()) {
+      case POLL_START -> {
+        watermarks.pollStarted(output, record.timestamp());
+        watermarks.unitStarted(false);
+      }
+      case RECORD -> {
+        if (record.value() != null) {
+          watermarks.collect(output, record.value(), record.timestamp());
+        }
+        pendingAcks.add(record.exchange());
+      }
+      case POLL_END -> {
+        watermarks.unitCompleted(output, record.timestamp());
+        watermarks.pollCompleted(output);
+      }
     }
-    if (idle) {
-      output.markActive();
-      idle = false;
-    }
-    if (record.value() != null) {
-      output.collect(record.value(), record.timestamp());
-    }
-    pendingAcks.add(record.exchange());
   }
 }

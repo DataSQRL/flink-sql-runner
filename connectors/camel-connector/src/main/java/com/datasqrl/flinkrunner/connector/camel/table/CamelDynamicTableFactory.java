@@ -26,17 +26,15 @@ import com.datasqrl.flinkrunner.camel.AckSource;
 import com.datasqrl.flinkrunner.camel.Bind;
 import com.datasqrl.flinkrunner.camel.FileSource;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelClasspath;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelContextFactory;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSchedule;
 import com.google.auto.service.AutoService;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ExecutionOptions;
@@ -71,8 +69,6 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
 
   public static final String IDENTIFIER = "camel";
 
-  private static final char COMPONENT_SEPARATOR = '.';
-
   @Override
   public String factoryIdentifier() {
     return IDENTIFIER;
@@ -102,7 +98,7 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
     UserSource source = UserSource.load(className, classLoader);
     CamelConnectorOptions.validateFor(source.mode(), tableOptions.keySet(), className);
     Map<String, String> componentOptions = componentOptions(tableOptions);
-    requireComponents(source, className, componentOptions.keySet(), classLoader);
+    requireComponents(source, className, componentOptions, classLoader);
     if (context.getCatalogTable().getResolvedSchema().getPrimaryKey().isPresent()) {
       throw new ValidationException(
           "Camel source tables are append-only and declare no primary key. Declare keys"
@@ -169,16 +165,12 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
   private static void requireComponents(
       UserSource source,
       String className,
-      Set<String> componentOptionKeys,
+      Map<String, String> componentOptions,
       ClassLoader classLoader) {
-    Set<String> bound = boundNames(source.instance());
-    for (String key : componentOptionKeys) {
-      int separator = key.indexOf(COMPONENT_SEPARATOR);
-      if (separator > 0) {
-        String name = key.substring(0, separator);
-        requireComponent(
-            name, "table options '" + COMPONENT_PREFIX + name + ".*'", bound, classLoader);
-      }
+    Set<String> bound = boundNames(source.instance(), className);
+    for (String name : configuredComponents(componentOptions)) {
+      requireComponent(
+          name, "table options '" + COMPONENT_PREFIX + name + ".*'", bound, classLoader);
     }
     endpoint(source)
         .flatMap(CamelClasspath::scheme)
@@ -194,13 +186,33 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
     }
   }
 
-  /** The names the source's {@link Bind} methods register, components among them. */
-  private static Set<String> boundNames(Object source) {
-    return Arrays.stream(source.getClass().getMethods())
-        .map(method -> method.getAnnotation(Bind.class))
-        .filter(Objects::nonNull)
-        .map(Bind::value)
-        .collect(Collectors.toSet());
+  /**
+   * The names the source's {@link Bind} methods register, components among them, checked the way
+   * the reader checks them.
+   */
+  private static Set<String> boundNames(Object source, String className) {
+    try {
+      return CamelContextFactory.bindMethods(source.getClass()).keySet();
+    } catch (IllegalArgumentException e) {
+      throw new ValidationException(
+          "Camel source class '" + className + "' cannot bind its beans: " + e.getMessage(), e);
+    }
+  }
+
+  /** The components the options configure, parsed the way the reader parses them. */
+  private static Set<String> configuredComponents(Map<String, String> componentOptions) {
+    try {
+      return CamelContextFactory.optionsByComponent(componentOptions).keySet();
+    } catch (IllegalArgumentException e) {
+      throw new ValidationException(
+          "Options starting with '"
+              + COMPONENT_PREFIX
+              + "' must be '"
+              + COMPONENT_PREFIX
+              + "<component>.<option>': "
+              + e.getMessage(),
+          e);
+    }
   }
 
   private static Optional<String> endpoint(UserSource source) {

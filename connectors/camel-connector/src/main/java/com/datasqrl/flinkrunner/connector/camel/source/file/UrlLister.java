@@ -20,7 +20,6 @@ import com.datasqrl.flinkrunner.connector.camel.source.polling.RateLimiter;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -31,7 +30,8 @@ import org.apache.camel.spi.PropertyConfigurer;
 /**
  * Reads one published document over HTTP(S). A listing is one conditional GET: {@code 304 Not
  * Modified} means the version already read is still current. Otherwise the version is a SHA-256 of
- * the content, so a document republished with the same content isn't read again.
+ * the content, so a document republished with the same content isn't read again. Only the latest
+ * version read counts as seen, so content that changes back to an earlier version is read again.
  *
  * <p>The validators ({@code ETag}, {@code Last-Modified}) are kept in memory only. After a restore
  * the first GET downloads the document, and the seen-set decides.
@@ -42,7 +42,9 @@ final class UrlLister implements FileLister {
   private final String url;
   private final RateLimiter rateLimiter;
   private final long timeoutMs;
-  private final Set<String> listed = new HashSet<>();
+
+  /** The version the current listing found, or {@code null} before its GET is answered. */
+  private String listedVersion;
 
   private boolean fetched;
   private String etag;
@@ -58,7 +60,7 @@ final class UrlLister implements FileLister {
 
   @Override
   public void startListing() {
-    listed.clear();
+    listedVersion = null;
     fetched = false;
   }
 
@@ -67,9 +69,11 @@ final class UrlLister implements FileLister {
     if (fetched) {
       return DONE;
     }
-    rateLimiter.acquire();
+    if (!rateLimiter.tryAcquire(timeoutMs)) {
+      return null;
+    }
     Exchange response =
-        runtime.sendWithRetries(
+        runtime.send(
             url,
             request -> {
               request.getMessage().setHeader(Exchange.HTTP_METHOD, "GET");
@@ -87,9 +91,7 @@ final class UrlLister implements FileLister {
     fetched = true;
     Integer status = response.getMessage().getHeader(Exchange.HTTP_RESPONSE_CODE, Integer.class);
     if (status != null && status == 304) {
-      if (lastVersion != null) {
-        listed.add(lastVersion);
-      }
+      listedVersion = lastVersion;
       return DONE;
     }
     byte[] content = response.getMessage().getBody(byte[].class);
@@ -99,7 +101,7 @@ final class UrlLister implements FileLister {
     etag = response.getMessage().getHeader("ETag", String.class);
     lastModified = response.getMessage().getHeader("Last-Modified", String.class);
     lastVersion = url + "@sha256:" + sha256(content);
-    listed.add(lastVersion);
+    listedVersion = lastVersion;
     if (skip.test(lastVersion)) {
       return DONE;
     }
@@ -110,7 +112,7 @@ final class UrlLister implements FileLister {
 
   @Override
   public Set<String> listed() {
-    return Set.copyOf(listed);
+    return listedVersion == null ? Set.of() : Set.of(listedVersion);
   }
 
   @Override

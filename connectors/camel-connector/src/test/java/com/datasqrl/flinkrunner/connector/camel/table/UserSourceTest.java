@@ -120,7 +120,7 @@ class UserSourceTest {
   }
 
   @Test
-  void loadsEachMode() {
+  void givenSourceOfEachMode_whenLoading_thenModeAndRecordClassAreResolved() {
     assertThat(load(Cursor.class))
         .extracting(UserSource::mode, UserSource::recordClass)
         .containsExactly(SourceMode.CURSOR, Out.class);
@@ -134,35 +134,35 @@ class UserSourceTest {
   }
 
   @Test
-  void rejectsAMissingClass() {
+  void givenMissingClass_whenLoading_thenRejected() {
     assertThatThrownBy(() -> load("no.such.Source"))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("no.such.Source");
   }
 
   @Test
-  void rejectsAClassWithoutANoArgumentConstructor() {
+  void givenClassWithoutNoArgumentConstructor_whenLoading_thenRejected() {
     assertThatThrownBy(() -> load(NeedsArgument.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("no-argument constructor");
   }
 
   @Test
-  void rejectsAClassWithoutAContract() {
+  void givenClassWithoutContract_whenLoading_thenRejected() {
     assertThatThrownBy(() -> load(Object.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("CursorSource, AckSource or FileSource");
   }
 
   @Test
-  void rejectsAClassWithTwoContracts() {
+  void givenClassWithTwoContracts_whenLoading_thenRejected() {
     assertThatThrownBy(() -> load(AckAndFile.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("exactly one");
   }
 
   @Test
-  void rejectsAnOutputThatIsNotARecord() {
+  void givenOutputThatIsNotARecord_whenLoading_thenRejected() {
     assertThatThrownBy(() -> load(Lines.class))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("must be a record");

@@ -16,30 +16,26 @@
 package com.datasqrl.flinkrunner.connector.camel.source.file;
 
 import com.datasqrl.flinkrunner.camel.FileSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelContextFactory;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
-import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceReader;
 import com.datasqrl.flinkrunner.connector.camel.source.ContractTypes;
 import com.datasqrl.flinkrunner.connector.camel.source.PollErrors;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
-import com.datasqrl.flinkrunner.connector.camel.source.SplitListSerializer;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSettings;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollingSourceBuilder;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.RateLimiter;
 import java.io.Serializable;
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.api.connector.source.Boundedness;
-import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.api.connector.source.SplitEnumerator;
-import org.apache.flink.api.connector.source.SplitEnumeratorContext;
-import org.apache.flink.api.java.typeutils.ResultTypeQueryable;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
-import org.apache.flink.metrics.Counter;
 
 /**
  * A Flink source that reads a {@link FileSource} in file mode: it lists the location on every poll,
@@ -56,16 +52,16 @@ import org.apache.flink.metrics.Counter;
  * }</pre>
  *
  * <p>A file's version is its path, mtime and size; for a URL it is a hash of the content, fetched
- * with a conditional GET. Every record of a snapshot unit carries the unit's timestamp, and with
- * {@link Builder#pollWatermarks(boolean)} a watermark at that timestamp follows the unit's last
- * record, meaning the unit is complete. A restore re-reads a half-emitted unit from the start with
- * the same timestamp, so downstream deduplicates by key, or by file and row for keyless data.
+ * with a conditional GET, and only the latest version read counts as seen. Every record of a
+ * snapshot unit carries the unit's timestamp, and with {@link Builder#pollWatermarks(boolean)} a
+ * watermark at that timestamp follows the unit's last record, meaning the unit is complete. A
+ * restore re-reads a half-emitted unit from the start with the same timestamp, so downstream
+ * deduplicates by key, or by file and row for keyless data.
  *
  * <p>The source has one split, so it reads on a single subtask regardless of parallelism.
  */
 @Internal
-public final class CamelFileSource<R>
-    implements Source<R, FileSplit, List<FileSplit>>, ResultTypeQueryable<R> {
+public final class CamelFileSource<R> extends CamelSource<R, FileSplit> {
 
   /** The order files of a listing are read in ({@code file.order}). */
   public enum Order {
@@ -140,11 +136,10 @@ public final class CamelFileSource<R>
   }
 
   private final FileSettings<?, ?, R> settings;
-  private final TypeInformation<R> producedType;
 
-  private CamelFileSource(FileSettings<?, ?, R> settings, TypeInformation<R> producedType) {
+  private CamelFileSource(FileSettings<?, ?, R> settings) {
+    super(settings.common().producedType(), settings.poll().bounded());
     this.settings = settings;
-    this.producedType = producedType;
   }
 
   /** Emits what the source maps, typed by {@link FileSource}'s first type argument. */
@@ -162,69 +157,54 @@ public final class CamelFileSource<R>
   }
 
   @Override
-  public Boundedness getBoundedness() {
-    return settings.poll().bounded() ? Boundedness.BOUNDED : Boundedness.CONTINUOUS_UNBOUNDED;
-  }
-
-  @Override
   public SourceReader<R, FileSplit> createReader(SourceReaderContext readerContext)
       throws Exception {
     return createReader(settings, readerContext);
   }
 
   private static <OUT, IN, R> SourceReader<R, FileSplit> createReader(
-      FileSettings<OUT, IN, R> settings, SourceReaderContext readerContext) throws Exception {
-    settings.converter().open(readerContext);
-    ClassLoader classLoader = readerContext.getUserCodeClassLoader().asClassLoader();
-    PollErrors pollErrors = settings.poll().newPollErrors(settings.location());
+      FileSettings<OUT, IN, R> settings, SourceReaderContext context) throws Exception {
+    SourceSettings<OUT, R> common = settings.common();
+    common.converter().open(context);
+    CamelContextFactory contextFactory = contextFactory(settings.source(), common, context);
+    PollErrors pollErrors = pollErrors(settings.location(), common, context);
     RateLimiter rateLimiter = new RateLimiter(settings.poll().rateLimitPerMinute());
-    long timeoutMs = settings.poll().fetchTimeout().toMillis();
+    long timeoutMs = common.fetchTimeout().toMillis();
     CamelRuntime runtime;
     FileLister lister;
     if (settings.isUrl()) {
       runtime =
-          new CamelRuntime(
-              classLoader,
-              settings.source(),
-              settings.componentOptions(),
-              settings.location(),
-              pollErrors,
-              UrlLister::configure);
+          CamelRuntime.sending(
+              contextFactory, pollErrors, settings.location(), UrlLister::configure);
       lister = new UrlLister(runtime, settings.location(), rateLimiter, timeoutMs);
     } else {
       SeenSetRepository repository = new SeenSetRepository();
       runtime =
-          new CamelRuntime(
-              classLoader,
-              settings.source(),
-              settings.componentOptions(),
-              settings.location(),
+          CamelRuntime.receiving(
+              contextFactory,
               pollErrors,
+              settings.location(),
               endpoint -> CamelFileLister.configure(endpoint, repository, settings));
       lister = new CamelFileLister(runtime, repository, rateLimiter, timeoutMs);
     }
-    Counter dropped = readerContext.metricGroup().counter("numRecordsDropped");
-    Counter failed = readerContext.metricGroup().counter("numRecordsFailed");
-    return new FileSourceReader<>(
-        () -> new FileSplitReader<>(settings, lister, dropped, failed),
-        new FileRecordEmitter<>(
-            settings.snapshotUnit(),
-            settings.seenRetention().toMillis(),
-            settings.poll().pollWatermarks()),
+    RecordMapper<IN, OUT, R> mapper =
+        new RecordMapper<>(
+            settings.source()::map,
+            common.converter(),
+            common.recordFailureHandler(),
+            context.metricGroup());
+    return new CamelSourceReader<>(
+        () -> new FileSplitReader<>(settings, runtime, lister, mapper),
+        new FileRecordEmitter<>(settings.seenRetention().toMillis(), common.pollWatermarks()),
         runtime,
-        readerContext);
+        split -> new FileSplitState(split, settings.unitReplacesSeen()),
+        FileSplitState::toSplit,
+        context);
   }
 
   @Override
-  public SplitEnumerator<FileSplit, List<FileSplit>> createEnumerator(
-      SplitEnumeratorContext<FileSplit> enumContext) {
-    return new CamelSplitEnumerator<>(enumContext, List.of(FileSplit.initial()));
-  }
-
-  @Override
-  public SplitEnumerator<FileSplit, List<FileSplit>> restoreEnumerator(
-      SplitEnumeratorContext<FileSplit> enumContext, List<FileSplit> unassigned) {
-    return new CamelSplitEnumerator<>(enumContext, unassigned);
+  protected FileSplit initialSplit() {
+    return FileSplit.initial();
   }
 
   @Override
@@ -232,23 +212,12 @@ public final class CamelFileSource<R>
     return FileSplitSerializer.INSTANCE;
   }
 
-  @Override
-  public SimpleVersionedSerializer<List<FileSplit>> getEnumeratorCheckpointSerializer() {
-    return new SplitListSerializer<>(FileSplitSerializer.INSTANCE);
-  }
-
-  @Override
-  public TypeInformation<R> getProducedType() {
-    return producedType;
-  }
-
   /** Builds a {@link CamelFileSource}. */
   @Internal
-  public static final class Builder<OUT, IN, R> extends PollingSourceBuilder<Builder<OUT, IN, R>> {
+  public static final class Builder<OUT, IN, R>
+      extends PollingSourceBuilder<OUT, R, Builder<OUT, IN, R>> {
 
     private final FileSource<OUT, IN> source;
-    private final RecordConverter<OUT, R> converter;
-    private final TypeInformation<R> producedType;
     private Readiness readiness = Readiness.stableSize();
     private Order order = Order.NAME;
     private SnapshotUnit snapshotUnit = SnapshotUnit.FILE;
@@ -259,9 +228,8 @@ public final class CamelFileSource<R>
         FileSource<OUT, IN> source,
         RecordConverter<OUT, R> converter,
         TypeInformation<R> producedType) {
+      super(converter, producedType);
       this.source = Objects.requireNonNull(source, "source");
-      this.converter = Objects.requireNonNull(converter, "converter");
-      this.producedType = Objects.requireNonNull(producedType, "producedType");
     }
 
     /** When a listed file is ready to read. Defaults to a stable size. Ignored for URLs. */
@@ -313,16 +281,14 @@ public final class CamelFileSource<R>
       return new CamelFileSource<>(
           new FileSettings<>(
               source,
-              converter,
-              componentOptions(),
-              location,
+              sourceSettings(),
               poll,
+              location,
               readiness,
               order,
               FileSettings.isUrl(location) ? SnapshotUnit.FILE : snapshotUnit,
               seenRetention,
-              minRowRatio),
-          producedType);
+              minRowRatio));
     }
   }
 }

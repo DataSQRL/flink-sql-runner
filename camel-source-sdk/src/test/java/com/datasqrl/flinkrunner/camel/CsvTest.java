@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 class CsvTest {
 
   @Test
-  void parsesQuotedFields() {
+  void givenQuotedField_whenParsing_thenQuotedCommaIsKept() {
     Exchange file = new DefaultExchange(new DefaultCamelContext());
     file.getMessage().setBody("1,\"a,b\"\n2,c\n");
 

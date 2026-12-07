@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
 class SoqlTest {
 
   @Test
-  void datetimeHasWholeSecondsInUtc() {
+  void givenInstantWithMillis_whenFormattingDatetime_thenWholeSecondsInUtc() {
     assertThat(Soql.datetime(Instant.parse("2026-11-19T10:15:30.987Z")))
         .isEqualTo("2026-11-19T10:15:30Z");
   }

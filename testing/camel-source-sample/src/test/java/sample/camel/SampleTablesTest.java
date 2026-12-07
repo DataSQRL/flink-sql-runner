@@ -41,7 +41,7 @@ class SampleTablesTest {
         "recent_changes",
         "csv_drop"
       })
-  void everySampleTablePlans(String table) throws IOException {
+  void givenSampleTableDdl_whenExplainingSelect_thenTablePlans(String table) throws IOException {
     TableEnvironment tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
 
     tEnv.executeSql(ddl(table));

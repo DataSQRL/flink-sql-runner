@@ -40,6 +40,8 @@ connector checks the classpath when the job is planned:
 - Planning fails when a component is missing: one a `camel.component.<name>.*` option configures,
   or the one an ack source's endpoint or a file source's location names. A component the source
   binds with `@Bind` under that name counts as present.
+- Planning fails for a `camel.component.*` key that isn't `camel.component.<name>.<option>`, for a
+  `@Bind` method that takes arguments, and for two `@Bind` methods with one name.
 - A cursor source's requests are only built at runtime, so a request to a missing component fails
   the job there, without retries. So does an endpoint whose component comes from a property
   placeholder.
@@ -52,9 +54,18 @@ setup: the sources depend on `camel-source-sdk` (compile) and `camel-connector` 
 
 A source class is public, has a public no-argument constructor, implements exactly one of the three
 contracts, and emits a Java record. `@CamelSource` marks it for discovery. All contract methods run
-on the fetcher thread. `map` returning `null` drops the record; `map` throwing skips the record,
-logs it at WARN and counts it in the `numRecordsFailed` metric. Dropped and failed records still
-count as consumed.
+on the fetcher thread.
+
+`map` returning `null` drops the record and counts it in the `numRecordsDropped` metric. `map`
+throwing counts it in `numRecordsFailed`, and `scan.record-failure.handler` decides the rest:
+
+- `log` (the default) logs the record at WARN and skips it.
+- `fail` fails the job, and nothing of the failed fetch is emitted. A restart reads the record
+  again, so the job keeps failing until the record or `map` is fixed.
+
+In ack and file mode a dropped or skipped record still counts as consumed: its message is
+acknowledged, its row is part of its file. In cursor mode only an emitted record has a position, so
+a dropped or skipped one doesn't move it, see [Cursor mode](#cursor-mode-1).
 
 The examples below are in [`testing/camel-source-sample`](../../testing/camel-source-sample), each
 with its table under `src/main/resources/sample/camel`.
@@ -250,9 +261,10 @@ Source classes log through the SLF4J API, which Flink provides.
 | :--- | :--- | :--- | :--- | :--- |
 | `source.class` | String | required | all | The source class |
 | `fetch.timeout` | Duration | 1 s | all | How long one Camel receive waits, and the longest the fetcher blocks while idle |
-| `retry.max-attempts` | Integer | 10 | all | Failed fetches in a row before the job fails; 0 turns retries off |
-| `retry.initial-backoff` | Duration | 1 min | all | Delay before the first retry, doubling after each failure |
-| `retry.max-backoff` | Duration | 30 min | all | Upper bound of the delay between retries |
+| `retry.max-attempts` | Integer | 5 | all | Failed fetches in a row before the job fails; 0 turns retries off |
+| `retry.initial-backoff` | Duration | 1 s | all | Delay before the first retry, doubling after each failure |
+| `retry.max-backoff` | Duration | 30 s | all | Upper bound of the delay between retries |
+| `scan.record-failure.handler` | `log`, `fail` | `log` | all | What happens to a record `map` or its conversion to a row throws on |
 | `scan.bounded` | Boolean | false | all | Bounded read, see below |
 | `poll.interval` | Duration | 5 min | cursor, file | Time between polls once a poll is complete |
 | `poll.cron` | Quartz cron expression | none | cursor, file | When polls start, e.g. `0 0 6 * * ?` for 06:00 daily, in `table.local-time-zone`; set it or `poll.interval`, not both |
@@ -271,6 +283,13 @@ Source classes log through the SLF4J API, which Flink provides.
 
 An option of another mode, such as `file.order` on a cursor source, fails planning with the option
 and the mode. A table with a primary key fails planning too.
+
+**Retries.** The defaults ride out a blip of about 15 seconds inside the source, then fail the job
+and leave a longer outage to Flink's restart strategy, where it shows as restarts. While a source
+retries, its `numConsecutiveFetchFailures` gauge holds the failed fetches in a row; it is 0 once a
+fetch succeeds.
+A failure while Camel starts, such as a component that can't log in, counts as a failed fetch too
+and is retried the same way. A missing Camel component fails the job straight away.
 
 **Bounded reads.** With `scan.bounded`, a cursor source finishes after one complete poll, a file
 source after one listing is fully processed, and an ack source after `ack.empty-polls` empty
@@ -296,8 +315,22 @@ fires the acks.
 Declare them with `METADATA` or `METADATA FROM '<key>'`, e.g.
 `file_name STRING METADATA FROM 'file'`. A key of another mode fails planning.
 
-With `WATERMARK FOR ingested_at AS SOURCE_WATERMARK()`, the source emits a watermark at a unit's
-timestamp once the unit completes with new rows, then marks itself idle until the next unit.
+With `WATERMARK FOR ingested_at AS SOURCE_WATERMARK()`, the source follows one event-time protocol
+in every mode:
+
+- A poll that starts at T emits the watermark T - 1 before its request, receive or listing goes
+  out. That makes the source active again, so an operator with other inputs, such as a join,
+  can't move its watermark past T while the poll's rows are on their way.
+- A unit that completes with rows emits the watermark T. A unit without rows doesn't, so an
+  unchanged poll never completes a snapshot at its own timestamp.
+- A poll that got its answer marks the source idle until the next poll starts, with or without
+  rows. A source with nothing new therefore never holds back the event time of other inputs. A poll
+  that is failing or backing off stays active until the endpoint answers, and so does a file
+  listing unit that waits for a file.
+
+A row can still arrive behind another input's watermark if that watermark is within a few
+milliseconds of the wall clock, because the poll's first watermark needs that long to reach the
+operator.
 
 ## Types
 
@@ -345,7 +378,8 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   checkpoint covers every received message, and receiving pauses from a checkpoint's snapshot
   until that commit. On a quiet queue that is about as long as the checkpoint takes; under a
   steady flow the commit takes one more checkpoint, so the source receives in roughly every other
-  checkpoint interval. The endpoint supplies the connection factory, queue, selector and message
+  checkpoint interval. An aborted checkpoint ends the pause, and the next snapshot starts it
+  again. The endpoint supplies the connection factory, queue, selector and message
   mapping; camel-jms's other consumer options don't apply, and topics are rejected.
 - `ack.max-pending` pauses receiving while that many exchanges wait for a checkpoint. The
   checkpoint interval must stay below any visibility or lease timeout of the source system.
@@ -353,9 +387,14 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   endpoint's `pollingConsumerQueueSize` to 1, overriding the URI. A batch the component's own poll
   has already fetched waits on top of that, such as up to `maxMessagesPerPoll` SQS messages, so
   keep such batches small next to `ack.max-pending`.
-- Every record carries the timestamp of the poll that received it.
+- A poll is one receive that waits up to `fetch.timeout`, plus whatever else is ready. Every
+  record carries the timestamp at which its poll started.
 - With `retry.max-attempts` above 0, Camel's fetch errors back off exponentially and fail the job
-  after that many failures in a row. With 0, Camel logs a failed poll and polls again.
+  after that many failures in a row. With 0, Camel logs a failed poll and polls again. A receive
+  that returns, with or without a message, ends a row of failures; a failure while taking the
+  messages that are ready ends the batch with what it has and counts as a failed fetch.
+- With `scan.record-failure.handler = fail`, a message `map` throws on is never acknowledged, so
+  the source system delivers it again after the restart.
 
 ### Cursor mode
 
@@ -365,6 +404,13 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
 - The emitter moves the checkpointed position to each emitted record's position, so a restore
   re-requests from there. Records must arrive in position order: within one response and its
   pages, a record behind the previous one (for a `Comparable` position) fails the job.
+- A record that `map` drops or throws on has no position and doesn't move it. With a response that
+  holds everything since the position, such records are simply requested again until a later
+  record is emitted. A response capped by a LIMIT must declare the cap with
+  `Request.limit(n)`: when a response that full leaves the position where it was, because every
+  record was dropped, failed or shares that position, the job fails with a message, instead of
+  requesting the same page on every poll and never reading what follows it. Prefer filtering in
+  the request, or paging with `next`.
 - `cursor.lookback` starts every request that far before the position, so rows that concurrent
   writers commit out of position order are still read. Rows in the window are emitted again and
   deduplicated downstream; they never move the position back. The position must be `Comparable`,
@@ -393,7 +439,9 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   A version enters the checkpointed seen-set only once its last record is emitted, and is forgotten
   after `file.seen-retention` without appearing in a listing.
 - A URL is fetched with a conditional GET (`If-None-Match`, `If-Modified-Since`); its version is a
-  SHA-256 of the content, so a republished but unchanged document isn't read again.
+  SHA-256 of the content, so a republished but unchanged document isn't read again. Only the
+  latest version read counts as seen: content that changes back to an earlier version is read
+  again.
 - `file.ready`: `stable-size` (Camel's `readLock=changed`), `trigger:<suffix>` (Camel's
   `doneFileName`) or `none`. `file.order`: `name`, `mtime` or `none`.
 - `file.snapshot-unit`: with `file` each new file is a unit with its own timestamp. With
@@ -403,13 +451,17 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   else. Downstream deduplicates by key, or by `file` and `row` for keyless data.
 - `file.min-row-ratio` fails the job when a unit has fewer than that ratio of the previous unit's
   rows, so a truncated download can't look like mass deletion.
+- A row that `map` throws on is skipped or fails the job, as `scan.record-failure.handler` says. A
+  file that `records` can't parse always fails the job, and the restart reads that file again
+  first: the job keeps failing until the file is fixed or removed.
 
 ### Shared by cursor and file mode
 
 Every record of one unit (a cursor poll, or a file or listing) carries the unit's timestamp T,
-`max(now, lastT + 1ms)`, with both kept in split state. A unit without rows emits no watermark, so
-an unchanged poll never closes a snapshot. `rate-limit` caps Camel calls (requests and listings)
-per minute.
+`max(now, lastT + 2ms)`, with both kept in split state. A unit without rows emits no watermark at
+T, so an unchanged poll never closes a snapshot. `rate-limit` caps Camel calls (requests and
+listings) per minute; a call that has to wait never blocks the fetcher for longer than
+`fetch.timeout`.
 
 With `poll.cron`, a completed poll waits for the next time the expression matches instead of
 `poll.interval`. The first poll after a start or restore runs right away, as with an interval.

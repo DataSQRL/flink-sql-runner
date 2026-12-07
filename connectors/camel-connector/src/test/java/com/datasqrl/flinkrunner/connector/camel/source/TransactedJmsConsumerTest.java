@@ -15,11 +15,9 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -56,17 +54,17 @@ class TransactedJmsConsumerTest {
   }
 
   @Test
-  void commitsOnceEveryReceivedMessageIsAcknowledged() throws Exception {
+  void givenReceivedMessages_whenAllAreAcknowledged_thenTheyAreCommitted() throws Exception {
     broker.send(QUEUE, "a", "b", "c");
-    assertEquals(List.of("a", "b", "c"), receive(3));
+    assertThat(receive(3)).containsExactly("a", "b", "c");
 
     consumer.acknowledged(3);
 
-    assertEquals(0, broker.depth(QUEUE));
+    assertThat(broker.depth(QUEUE)).isZero();
   }
 
   @Test
-  void commitsNothingWhileAReceivedMessageIsUnacknowledged() throws Exception {
+  void givenReceivedMessages_whenOneIsUnacknowledged_thenNothingIsCommitted() throws Exception {
     broker.send(QUEUE, "a", "b", "c");
     receive(3);
 
@@ -74,31 +72,31 @@ class TransactedJmsConsumerTest {
     consumer.acknowledged(2);
     consumer.close();
 
-    assertEquals(3, broker.depth(QUEUE));
+    assertThat(broker.depth(QUEUE)).isEqualTo(3);
   }
 
   @Test
-  void pausesFromACheckpointUntilTheCommit() throws Exception {
+  void givenReceivedMessage_whenACheckpointStarts_thenPausedUntilTheCommit() throws Exception {
     broker.send(QUEUE, "a");
     receive(1);
-    assertFalse(consumer.paused());
+    assertThat(consumer.paused()).isFalse();
 
     consumer.checkpointStarted();
-    assertTrue(consumer.paused());
+    assertThat(consumer.paused()).isTrue();
 
     consumer.acknowledged(1);
-    assertFalse(consumer.paused());
+    assertThat(consumer.paused()).isFalse();
   }
 
   @Test
-  void keepsReceivingThroughACheckpointWithNothingToCommit() {
+  void givenNothingToCommit_whenACheckpointStarts_thenReceivingContinues() {
     consumer.checkpointStarted();
 
-    assertFalse(consumer.paused());
+    assertThat(consumer.paused()).isFalse();
   }
 
   @Test
-  void reconnectsAfterAFailedReceive() throws Exception {
+  void givenRestartedBroker_whenReceivingAfterAFailedReceive_thenReconnects() throws Exception {
     broker.send(QUEUE, "a");
     receive(1);
     int port = broker.openWirePort();
@@ -107,11 +105,11 @@ class TransactedJmsConsumerTest {
     broker = new TestJmsBroker(port);
     broker.send(QUEUE, "b");
 
-    assertEquals("b", awaitBody());
+    assertThat(awaitBody()).isEqualTo("b");
   }
 
   @Test
-  void survivesAFailedCommit() throws Exception {
+  void givenClosedBroker_whenTheCommitFails_thenTheConsumerSurvives() throws Exception {
     broker.send(QUEUE, "a");
     receive(1);
     broker.close();
@@ -119,16 +117,15 @@ class TransactedJmsConsumerTest {
     // Throwing here would take down the thread that acknowledges, and the task manager with it.
     consumer.acknowledged(1);
 
-    assertFalse(consumer.paused());
+    assertThat(consumer.paused()).isFalse();
   }
 
   @Test
-  void rejectsTopics() throws Exception {
+  void givenTopicEndpoint_whenCreatingTheConsumer_thenRejected() throws Exception {
     String topicUri = broker.endpointUri("jms", QUEUE).replace(":queue:", ":topic:");
 
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new TransactedJmsConsumer(camel.getEndpoint(topicUri)));
+    assertThatThrownBy(() -> new TransactedJmsConsumer(camel.getEndpoint(topicUri)))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   private List<String> receive(int count) {

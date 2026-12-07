@@ -17,28 +17,21 @@ package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.camel.AckSource;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
-import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSourceBuilder;
 import com.datasqrl.flinkrunner.connector.camel.source.ContractTypes;
-import com.datasqrl.flinkrunner.connector.camel.source.PollErrors;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
-import java.time.Duration;
-import java.util.List;
-import java.util.Map;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
+import com.datasqrl.flinkrunner.connector.camel.source.SourceSettings;
 import java.util.Objects;
 import org.apache.camel.Endpoint;
+import org.apache.camel.Exchange;
 import org.apache.camel.support.DefaultEndpoint;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.api.connector.source.Boundedness;
-import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.api.connector.source.SplitEnumerator;
-import org.apache.flink.api.connector.source.SplitEnumeratorContext;
-import org.apache.flink.api.java.typeutils.ResultTypeQueryable;
-import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
-import org.apache.flink.metrics.Counter;
 
 /**
  * A Flink source that reads an {@link AckSource} from its Camel consumer endpoint, in ack mode:
@@ -60,8 +53,7 @@ import org.apache.flink.metrics.Counter;
  * component is checked.
  */
 @Internal
-public final class CamelAckSource<R>
-    implements Source<R, AckSplit, List<AckSplit>>, ResultTypeQueryable<R> {
+public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
 
   /**
    * Exchanges Camel's polling consumer may hold that were taken from the source system but not yet
@@ -70,11 +62,10 @@ public final class CamelAckSource<R>
   private static final int FETCH_AHEAD = 1;
 
   private final AckSettings<?, R> settings;
-  private final TypeInformation<R> producedType;
 
-  private CamelAckSource(AckSettings<?, R> settings, TypeInformation<R> producedType) {
+  private CamelAckSource(AckSettings<?, R> settings) {
+    super(settings.common().producedType(), settings.isBounded());
     this.settings = settings;
-    this.producedType = producedType;
   }
 
   /** Emits what the source maps, typed by {@link AckSource}'s type argument. */
@@ -90,56 +81,38 @@ public final class CamelAckSource<R>
   }
 
   @Override
-  public Boundedness getBoundedness() {
-    return settings.isBounded() ? Boundedness.BOUNDED : Boundedness.CONTINUOUS_UNBOUNDED;
-  }
-
-  @Override
   public SourceReader<R, AckSplit> createReader(SourceReaderContext readerContext)
       throws Exception {
     return createReader(settings, readerContext);
   }
 
   private static <OUT, R> SourceReader<R, AckSplit> createReader(
-      AckSettings<OUT, R> settings, SourceReaderContext readerContext) throws Exception {
-    settings.converter().open(readerContext);
-    PollErrors pollErrors =
-        settings.retriesFetchErrors()
-            ? new PollErrors(
-                settings.endpointUri(),
-                settings.retryMaxAttempts(),
-                settings.retryInitialBackoff(),
-                settings.retryMaxBackoff())
-            : null;
+      AckSettings<OUT, R> settings, SourceReaderContext context) throws Exception {
+    SourceSettings<OUT, R> common = settings.common();
+    common.converter().open(context);
     CamelRuntime runtime =
-        new CamelRuntime(
-            readerContext.getUserCodeClassLoader().asClassLoader(),
-            settings.source(),
-            settings.componentOptions(),
+        CamelRuntime.receiving(
+            contextFactory(settings.source(), common, context),
+            pollErrors(settings.endpointUri(), common, context),
             settings.endpointUri(),
-            pollErrors,
             CamelAckSource::limitFetchAhead);
-    PendingAcks pendingAcks = new PendingAcks();
-    Counter dropped = readerContext.metricGroup().counter("numRecordsDropped");
-    Counter failed = readerContext.metricGroup().counter("numRecordsFailed");
+    RecordMapper<Exchange, OUT, R> mapper =
+        new RecordMapper<>(
+            settings.source()::map,
+            common.converter(),
+            common.recordFailureHandler(),
+            context.metricGroup());
     return new AckSourceReader<>(
-        () -> new AckSplitReader<>(settings, runtime, dropped, failed),
+        () -> new AckSplitReader<>(settings, runtime, mapper),
         runtime,
-        pendingAcks,
-        new Configuration(),
-        readerContext);
+        new PendingAcks(),
+        common.pollWatermarks(),
+        context);
   }
 
   @Override
-  public SplitEnumerator<AckSplit, List<AckSplit>> createEnumerator(
-      SplitEnumeratorContext<AckSplit> enumContext) {
-    return new CamelSplitEnumerator<>(enumContext, List.of(new AckSplit()));
-  }
-
-  @Override
-  public SplitEnumerator<AckSplit, List<AckSplit>> restoreEnumerator(
-      SplitEnumeratorContext<AckSplit> enumContext, List<AckSplit> unassigned) {
-    return new CamelSplitEnumerator<>(enumContext, unassigned);
+  protected AckSplit initialSplit() {
+    return AckSplit.initial();
   }
 
   @Override
@@ -147,53 +120,18 @@ public final class CamelAckSource<R>
     return AckSplitSerializer.INSTANCE;
   }
 
-  @Override
-  public SimpleVersionedSerializer<List<AckSplit>> getEnumeratorCheckpointSerializer() {
-    return AckEnumeratorStateSerializer.INSTANCE;
-  }
-
-  @Override
-  public TypeInformation<R> getProducedType() {
-    return producedType;
-  }
-
   /** Builds a {@link CamelAckSource}. */
   @Internal
-  public static final class Builder<OUT, R> {
+  public static final class Builder<OUT, R> extends CamelSourceBuilder<OUT, R, Builder<OUT, R>> {
 
     private final AckSource<OUT> source;
-    private final RecordConverter<OUT, R> converter;
-    private final TypeInformation<R> producedType;
-    private Map<String, String> componentOptions = Map.of();
-    private Duration receiveTimeout = Duration.ofSeconds(1);
     private int maxPending = 10_000;
     private int stopAfterEmptyPolls;
-    private boolean pollWatermarks;
-    private int retryMaxAttempts;
-    private Duration retryInitialBackoff = Duration.ofMinutes(1);
-    private Duration retryMaxBackoff = Duration.ofMinutes(30);
 
     private Builder(
         AckSource<OUT> source, RecordConverter<OUT, R> converter, TypeInformation<R> producedType) {
+      super(converter, producedType);
       this.source = Objects.requireNonNull(source, "source");
-      this.converter = Objects.requireNonNull(converter, "converter");
-      this.producedType = Objects.requireNonNull(producedType, "producedType");
-    }
-
-    /**
-     * Camel component options, keyed {@code <component>.<option>} such as {@code
-     * salesforce.clientId}. The component name ends at the first dot. An unknown option fails the
-     * reader.
-     */
-    public Builder<OUT, R> componentOptions(Map<String, String> componentOptions) {
-      this.componentOptions = Map.copyOf(componentOptions);
-      return this;
-    }
-
-    /** How long one receive waits for an exchange. Defaults to 1s. */
-    public Builder<OUT, R> receiveTimeout(Duration receiveTimeout) {
-      this.receiveTimeout = receiveTimeout;
-      return this;
     }
 
     /** Max exchanges held while waiting for a checkpoint. Defaults to 10,000. */
@@ -211,46 +149,17 @@ public final class CamelAckSource<R>
       return this;
     }
 
-    /**
-     * Emits a watermark at the poll timestamp after every poll that received exchanges, then marks
-     * the source idle until the next one. Off by default.
-     */
-    public Builder<OUT, R> pollWatermarks(boolean pollWatermarks) {
-      this.pollWatermarks = pollWatermarks;
-      return this;
-    }
-
-    /**
-     * Retries failed fetches with exponential backoff from {@code initialBackoff} up to {@code
-     * maxBackoff}, and fails the job after {@code maxAttempts} failures in a row. Off by default:
-     * Camel then logs poll errors and keeps polling, and the source only sees empty receives.
-     */
-    public Builder<OUT, R> retry(int maxAttempts, Duration initialBackoff, Duration maxBackoff) {
-      this.retryMaxAttempts = maxAttempts;
-      this.retryInitialBackoff = initialBackoff;
-      this.retryMaxBackoff = maxBackoff;
-      return this;
-    }
-
     public CamelAckSource<R> build() {
       String endpointUri = Objects.requireNonNull(source.endpoint(), "endpoint()");
       if (maxPending <= 0) {
         throw new IllegalArgumentException("maxPending must be positive");
       }
+      if (stopAfterEmptyPolls < 0) {
+        throw new IllegalArgumentException("stopAfterEmptyPolls must not be negative");
+      }
       return new CamelAckSource<>(
           new AckSettings<>(
-              source,
-              converter,
-              componentOptions,
-              endpointUri,
-              receiveTimeout,
-              maxPending,
-              stopAfterEmptyPolls,
-              pollWatermarks,
-              retryMaxAttempts,
-              retryInitialBackoff,
-              retryMaxBackoff),
-          producedType);
+              source, sourceSettings(), endpointUri, maxPending, stopAfterEmptyPolls));
     }
   }
 

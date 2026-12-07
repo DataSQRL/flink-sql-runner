@@ -25,14 +25,10 @@ import org.apache.flink.connector.base.source.reader.RecordEmitter;
  */
 final class FileRecordEmitter<OUT> implements RecordEmitter<FileRecord<OUT>, OUT, FileSplitState> {
 
-  private final CamelFileSource.SnapshotUnit snapshotUnit;
   private final long seenRetentionMs;
   private final UnitWatermarks watermarks;
-  private boolean rowsInUnit;
 
-  FileRecordEmitter(
-      CamelFileSource.SnapshotUnit snapshotUnit, long seenRetentionMs, boolean pollWatermarks) {
-    this.snapshotUnit = snapshotUnit;
+  FileRecordEmitter(long seenRetentionMs, boolean pollWatermarks) {
     this.seenRetentionMs = seenRetentionMs;
     this.watermarks = new UnitWatermarks(pollWatermarks);
   }
@@ -40,31 +36,23 @@ final class FileRecordEmitter<OUT> implements RecordEmitter<FileRecord<OUT>, OUT
   @Override
   public void emitRecord(FileRecord<OUT> record, SourceOutput<OUT> output, FileSplitState state) {
     switch (record.kind()) {
+      case POLL_START -> watermarks.pollStarted(output, record.timestamp());
       case UNIT_START -> {
-        // A unit resumed after a restore already emitted rows at this timestamp.
-        rowsInUnit = state.unitT() == record.timestamp();
+        // A unit resumed after a restore may already have emitted rows at this timestamp.
+        watermarks.unitStarted(state.unitT() == record.timestamp());
         state.unitStarted(record.timestamp(), record.key());
       }
-      case RECORD -> {
-        watermarks.beforeRecord(output);
-        output.collect(record.value(), record.timestamp());
-        rowsInUnit = true;
-      }
+      case RECORD -> watermarks.collect(output, record.value(), record.timestamp());
       case UNIT_END -> {
-        if (snapshotUnit == CamelFileSource.SnapshotUnit.LISTING) {
-          state.listingCompleted(record.timestamp(), record.keys(), record.rows(), record.at());
-        } else {
-          state.fileCompleted(
-              record.timestamp(), record.keys().iterator().next(), record.rows(), record.at());
-        }
-        watermarks.unitComplete(output, record.timestamp(), rowsInUnit);
-        rowsInUnit = false;
+        state.unitCompleted(record.timestamp(), record.keys(), record.rows(), record.at());
+        watermarks.unitCompleted(output, record.timestamp());
       }
       case UNIT_ABANDONED -> {
         state.unitAbandoned(record.timestamp());
-        rowsInUnit = false;
+        watermarks.unitAbandoned();
       }
       case LISTED -> state.listed(record.keys(), record.at(), seenRetentionMs);
+      case POLL_END -> watermarks.pollCompleted(output);
     }
   }
 }

@@ -15,9 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 
 import com.datasqrl.flinkrunner.connector.camel.source.FailOnceAfterCheckpoint;
 import com.datasqrl.flinkrunner.connector.camel.source.TestJmsBroker;
@@ -64,23 +63,25 @@ class JmsAckSourceIT {
 
   @ParameterizedTest
   @ValueSource(strings = {"jms", "amqp", "activemq6"})
-  void redeliversUntilACheckpointCommits(String component) throws Exception {
+  void givenQueuedMessages_whenRunning_thenRedeliveredUntilACheckpointCommits(String component)
+      throws Exception {
     broker.send(QUEUE, "a", "b", "c");
 
     // Without checkpoints nothing is safe to commit, so every message stays for redelivery.
-    assertEquals(
-        Set.of("a", "b", "c"), run(component, false, new Configuration(), stream -> stream));
-    assertEquals(3, broker.depth(QUEUE));
+    assertThat(run(component, false, new Configuration(), stream -> stream))
+        .containsExactlyInAnyOrder("a", "b", "c");
+    assertThat(broker.depth(QUEUE)).isEqualTo(3);
 
     // The same messages are delivered again, and the final checkpoint commits them.
-    assertEquals(
-        Set.of("a", "b", "c"), run(component, true, new Configuration(), stream -> stream));
+    assertThat(run(component, true, new Configuration(), stream -> stream))
+        .containsExactlyInAnyOrder("a", "b", "c");
     awaitEmptyQueue();
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"jms", "amqp", "activemq6"})
-  void failoverRedeliversMessagesNoCheckpointCovered(String component) throws Exception {
+  void givenFailureBeforeACheckpoint_whenRestarting_thenMessagesAreRedelivered(String component)
+      throws Exception {
     broker.send(QUEUE, "a", "b", "c");
     FAILED_ONCE.set(false);
 
@@ -100,13 +101,13 @@ class JmsAckSourceIT {
                       return value;
                     }));
 
-    assertTrue(FAILED_ONCE.get());
-    assertEquals(Set.of("a", "b", "c"), records);
+    assertThat(FAILED_ONCE.get()).isTrue();
+    assertThat(records).containsExactlyInAnyOrder("a", "b", "c");
     awaitEmptyQueue();
   }
 
   @Test
-  void commitsWhileMoreMessagesWait() throws Exception {
+  void givenMoreMessagesThanTheReaderHolds_whenRunning_thenCommitsInBetween() throws Exception {
     // More messages than the reader can hold between the broker and the pipeline.
     int messages = 3_000;
     broker.send(
@@ -136,8 +137,8 @@ class JmsAckSourceIT {
       }
     }
 
-    assertTrue(committedInBetween, "nothing was committed until the queue ran dry");
-    assertEquals(messages, records.size());
+    assertThat(committedInBetween).as("nothing was committed until the queue ran dry").isTrue();
+    assertThat(records).hasSize(messages);
     awaitEmptyQueue();
   }
 
@@ -158,7 +159,7 @@ class JmsAckSourceIT {
             .apply(env.fromSource(source(component), WatermarkStrategy.noWatermarks(), "camel"))
             .executeAndCollect()) {
       List<String> records = CollectionUtil.iteratorToList(results);
-      assertEquals(records.size(), Set.copyOf(records).size(), "duplicates in " + records);
+      assertThat(records).as("duplicates in " + records).doesNotHaveDuplicates();
       return Set.copyOf(records);
     }
   }
@@ -166,7 +167,7 @@ class JmsAckSourceIT {
   private CamelAckSource<String> source(String component) throws Exception {
     return CamelAckSource.builder(
             new BodyAckSource(broker.endpointUri(component, QUEUE), body -> body))
-        .receiveTimeout(Duration.ofMillis(500))
+        .fetchTimeout(Duration.ofMillis(500))
         .stopAfterEmptyPolls(3)
         .build();
   }

@@ -27,12 +27,12 @@ import org.junit.jupiter.api.Test;
 class JsonTest {
 
   @Test
-  void parsesText() {
+  void givenJsonText_whenParsing_thenFieldIsReadable() {
     assertThat(Json.parse("{\"a\":1}").get("a").asInt()).isEqualTo(1);
   }
 
   @Test
-  void bodyIsParsedOncePerExchange() {
+  void givenExchangeBody_whenReadingBodyTwice_thenParsedOnce() {
     Exchange exchange = new DefaultExchange(new DefaultCamelContext());
     exchange.getMessage().setBody(new ByteArrayInputStream("{\"a\":1}".getBytes(UTF_8)));
 

@@ -21,7 +21,6 @@ import com.datasqrl.flinkrunner.camel.CursorSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.List;
 import org.apache.flink.api.java.typeutils.TypeExtractor;
@@ -45,19 +44,16 @@ final class CursorStart {
    */
   static Class<?> positionClass(Class<?> sourceClass) {
     Type position = TypeExtractor.getParameterType(CursorSource.class, sourceClass, 1);
-    if (position instanceof Class<?> plain) {
-      return plain;
-    }
-    if (position instanceof ParameterizedType parameterized) {
-      return (Class<?>) parameterized.getRawType();
-    }
-    throw new ValidationException(
-        "'"
-            + CURSOR_START.key()
-            + "' needs a concrete position type, but Camel source class '"
-            + sourceClass.getName()
-            + "' leaves it as "
-            + position.getTypeName());
+    return JavaTypes.rawClass(position)
+        .orElseThrow(
+            () ->
+                new ValidationException(
+                    "'"
+                        + CURSOR_START.key()
+                        + "' needs a concrete position type, but Camel source class '"
+                        + sourceClass.getName()
+                        + "' leaves it as "
+                        + position.getTypeName()));
   }
 
   /**

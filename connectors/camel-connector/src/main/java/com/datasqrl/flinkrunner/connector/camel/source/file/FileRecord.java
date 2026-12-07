@@ -19,13 +19,15 @@ import java.util.Set;
 
 /**
  * What the file fetcher hands to the emitter: a mapped record, or a change to the split state at a
- * unit or listing boundary. {@code at} is the fetcher's wall-clock time, so the fetcher's and the
- * emitter's seen-sets age identically.
+ * poll, unit or listing boundary. {@code at} is the fetcher's wall-clock time, so the fetcher's and
+ * the emitter's seen-sets age identically.
  */
 record FileRecord<OUT>(
     Kind kind, OUT value, long timestamp, String key, Set<String> keys, long rows, long at) {
 
   enum Kind {
+    /** A poll starts: every record it emits carries {@code timestamp} or later. */
+    POLL_START,
     /** A unit starts at {@code timestamp}; {@code key} is its file for snapshot unit file. */
     UNIT_START,
     RECORD,
@@ -34,7 +36,13 @@ record FileRecord<OUT>(
     /** The unit at {@code timestamp} can't be completed and is given up. */
     UNIT_ABANDONED,
     /** A listing at {@code at} contained {@code keys}. */
-    LISTED
+    LISTED,
+    /** The poll is over and left no unit open. */
+    POLL_END
+  }
+
+  static <OUT> FileRecord<OUT> pollStart(long timestamp) {
+    return new FileRecord<>(Kind.POLL_START, null, timestamp, null, null, 0, 0);
   }
 
   static <OUT> FileRecord<OUT> unitStart(long timestamp, String key) {
@@ -55,5 +63,9 @@ record FileRecord<OUT>(
 
   static <OUT> FileRecord<OUT> listed(Set<String> keys, long at) {
     return new FileRecord<>(Kind.LISTED, null, 0, null, keys, 0, at);
+  }
+
+  static <OUT> FileRecord<OUT> pollEnd() {
+    return new FileRecord<>(Kind.POLL_END, null, 0, null, null, 0, 0);
   }
 }

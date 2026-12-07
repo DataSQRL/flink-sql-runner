@@ -18,20 +18,28 @@ package com.datasqrl.flinkrunner.connector.camel.source.ack;
 import org.apache.camel.Exchange;
 
 /**
- * A received exchange and its mapped value, handed from the fetcher thread to the emitter. The
- * value is {@code null} when the mapper dropped the record or failed on it; the exchange is still
- * acknowledged. The timestamp is the poll timestamp shared by every record of one fetch.
- *
- * <p>A record without an exchange marks the end of a poll, after which the emitter may emit a
- * watermark at the poll timestamp.
+ * What the ack fetcher hands to the emitter: a received exchange with its mapped value, or the
+ * start or end of a poll. The value is {@code null} when the mapper dropped the record or failed on
+ * it; the exchange is still acknowledged. The timestamp is the poll's, shared by its records.
  */
-record AckRecord<OUT>(OUT value, Exchange exchange, long timestamp) {
+record AckRecord<OUT>(Kind kind, OUT value, Exchange exchange, long timestamp) {
 
-  static <OUT> AckRecord<OUT> endOfPoll(long timestamp) {
-    return new AckRecord<>(null, null, timestamp);
+  enum Kind {
+    POLL_START,
+    RECORD,
+    /** The endpoint answered the poll, with or without exchanges. */
+    POLL_END
   }
 
-  boolean isEndOfPoll() {
-    return exchange == null;
+  static <OUT> AckRecord<OUT> pollStart(long timestamp) {
+    return new AckRecord<>(Kind.POLL_START, null, null, timestamp);
+  }
+
+  static <OUT> AckRecord<OUT> record(OUT value, Exchange exchange, long timestamp) {
+    return new AckRecord<>(Kind.RECORD, value, exchange, timestamp);
+  }
+
+  static <OUT> AckRecord<OUT> pollEnd(long timestamp) {
+    return new AckRecord<>(Kind.POLL_END, null, null, timestamp);
   }
 }

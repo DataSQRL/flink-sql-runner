@@ -15,11 +15,8 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -29,54 +26,74 @@ import org.junit.jupiter.api.Test;
 class PollErrorsTest {
 
   @Test
-  void failsAfterMaxAttemptsInARowAndResetsOnSuccess() throws Exception {
+  void givenMaxAttempts_whenPollsKeepFailing_thenGivesUpAndSuccessResetsCount() throws Exception {
     PollErrors errors =
-        new PollErrors("sftp://u@h/in?password=secret", 3, Duration.ZERO, Duration.ZERO);
+        new PollErrors(
+            "sftp://u@h/in?password=secret", new RetrySettings(3, Duration.ZERO, Duration.ZERO));
     IllegalStateException cause = new IllegalStateException("login failed");
 
     // Camel must not retry within the poll; the backoff decides when the next attempt is.
-    assertFalse(errors.rollback(null, null, 0, cause));
+    assertThat(errors.rollback(null, null, 0, cause)).isFalse();
     errors.failed(cause);
     errors.checkAttempts();
 
     // A successful poll, even an empty one, starts the count again.
     errors.commit(null, null, 0);
-    assertEquals(0, errors.consecutiveFailures());
+    assertThat(errors.consecutiveFailures()).isZero();
 
     errors.failed(cause);
     errors.failed(cause);
     errors.checkAttempts();
     errors.failed(cause);
-    IOException giveUp = assertThrows(IOException.class, errors::checkAttempts);
-    assertSame(cause, giveUp.getCause());
-    assertTrue(giveUp.getMessage().contains("after 3 failed attempts"), giveUp.getMessage());
-    assertFalse(giveUp.getMessage().contains("secret"), "password leaked: " + giveUp.getMessage());
+    assertThatThrownBy(errors::checkAttempts)
+        .isInstanceOf(IOException.class)
+        .hasCauseReference(cause)
+        .hasMessageContaining("after 3 failed attempts")
+        .as("password leaked")
+        .hasMessageNotContaining("secret");
   }
 
   @Test
-  void backsOffExponentiallyUpToTheMax() {
+  void givenRetryDelays_whenAPollFails_thenPollsBackOffUntilSuccess() {
     PollErrors errors =
-        new PollErrors("file:/in", 100, Duration.ofSeconds(10), Duration.ofSeconds(25));
-    assertTrue(errors.begin(null, null));
+        new PollErrors(
+            "file:/in", new RetrySettings(100, Duration.ofSeconds(10), Duration.ofSeconds(25)));
+    assertThat(errors.begin(null, null)).isTrue();
 
     errors.failed(new RuntimeException());
-    assertFalse(errors.begin(null, null), "polls are skipped while backing off");
-    assertFalse(errors.attemptAllowed());
+    assertThat(errors.begin(null, null)).as("polls are skipped while backing off").isFalse();
+    assertThat(errors.attemptAllowed()).isFalse();
 
     errors.succeeded();
-    assertTrue(errors.begin(null, null));
+    assertThat(errors.begin(null, null)).isTrue();
   }
 
   @Test
-  void doesNotCountARethrownPollFailureTwice() {
-    PollErrors errors = new PollErrors("file:/in", 10, Duration.ZERO, Duration.ZERO);
+  void givenRetriesOff_whenAFetchFails_thenTheFirstFailureFailsTheFetch() throws Exception {
+    PollErrors errors = new PollErrors("file:/in", RetrySettings.OFF);
+    errors.checkAttempts();
+    IllegalStateException cause = new IllegalStateException("broker down");
+
+    errors.failed(cause);
+
+    assertThat(errors.attemptAllowed()).as("no backoff without retries").isTrue();
+    assertThatThrownBy(errors::checkAttempts)
+        .isInstanceOf(IOException.class)
+        .hasMessage("Fetch from file:/in failed")
+        .hasCause(cause);
+  }
+
+  @Test
+  void givenFailedPoll_whenTheFailureIsRethrown_thenItIsCountedOnce() {
+    PollErrors errors =
+        new PollErrors("file:/in", new RetrySettings(10, Duration.ZERO, Duration.ZERO));
     Exception cause = new Exception("directory does not exist");
     errors.rollback(null, null, 0, cause);
     // File endpoints poll on the receiving thread and rethrow the failure, wrapped.
     errors.receiveFailed(RuntimeCamelException.wrapRuntimeCamelException(cause));
-    assertEquals(1, errors.consecutiveFailures());
+    assertThat(errors.consecutiveFailures()).isEqualTo(1);
 
     errors.receiveFailed(new IllegalStateException("broker down"));
-    assertEquals(2, errors.consecutiveFailures());
+    assertThat(errors.consecutiveFailures()).isEqualTo(2);
   }
 }

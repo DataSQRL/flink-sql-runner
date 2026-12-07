@@ -16,137 +16,130 @@
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
-import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitEnumerator;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitReader;
+import com.datasqrl.flinkrunner.connector.camel.source.FetcherSleep;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordContext;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
+import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import org.apache.camel.Exchange;
-import org.apache.flink.connector.base.source.reader.RecordsBySplits;
-import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
-import org.apache.flink.metrics.Counter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Runs on the single fetcher thread: receives exchanges through the ConsumerTemplate and maps them.
  *
- * <p>Each fetch blocks for at most the receive timeout, then drains whatever else is ready without
- * waiting. Receiving pauses while {@code maxPending} exchanges are waiting for a checkpoint, and
- * while the runtime has to commit what it received before it can take more.
+ * <p>A poll is one receive that blocks for at most the fetch timeout, plus whatever else is ready
+ * without waiting. Its start is handed to the emitter in a fetch of its own, before the receive,
+ * and it ends once the endpoint answered. Receiving pauses while {@code maxPending} exchanges are
+ * waiting for a checkpoint, and while the runtime has to commit what it received before it can take
+ * more.
  */
-final class AckSplitReader<OUT, R> implements SplitReader<AckRecord<R>, AckSplit> {
+final class AckSplitReader<OUT, R> extends CamelSplitReader<AckRecord<R>, AckSplit> {
 
   private static final Logger LOG = LoggerFactory.getLogger(AckSplitReader.class);
 
   private static final int MAX_BATCH = 500;
-  private static final int MAX_LOGGED_PAYLOAD = 500;
   private static final long MAX_PAUSE_MS = 100;
   // An exchange is one raw record.
   private static final long EXCHANGE_ROW = 1;
 
   private final AckSettings<OUT, R> settings;
   private final CamelRuntime runtime;
-  private final Counter droppedRecords;
-  private final Counter failedRecords;
+  private final RecordMapper<Exchange, OUT, R> mapper;
+  // Nothing is restored, so the timestamps only have to be monotonic within this reader.
+  private final PollClock clock = new PollClock();
 
-  private AckSplit split;
+  /** The poll in progress, or {@link PollClock#NONE}. */
+  private long pollTimestamp = PollClock.NONE;
+
   private int emptyPolls;
-  private long lastPollTimestamp = Long.MIN_VALUE;
   private boolean warnedFull;
 
   AckSplitReader(
-      AckSettings<OUT, R> settings,
-      CamelRuntime runtime,
-      Counter droppedRecords,
-      Counter failedRecords) {
+      AckSettings<OUT, R> settings, CamelRuntime runtime, RecordMapper<Exchange, OUT, R> mapper) {
+    super(runtime, settings.common().fetchTimeout());
     this.settings = settings;
     this.runtime = runtime;
-    this.droppedRecords = droppedRecords;
-    this.failedRecords = failedRecords;
+    this.mapper = mapper;
   }
 
   @Override
-  public RecordsWithSplitIds<AckRecord<R>> fetch() throws IOException {
-    if (split == null) {
-      return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
-    }
+  protected void open(AckSplit split) {}
 
+  @Override
+  protected boolean fetch(List<AckRecord<R>> records) throws IOException {
+    runtime.checkAcks();
     int capacity = settings.maxPending() - runtime.unacked();
     if (capacity <= 0) {
-      return waitForAcks();
+      warnFull();
+    } else {
+      warnedFull = false;
     }
-    warnedFull = false;
-    if (runtime.receivePaused()) {
-      return pause();
+    if (capacity <= 0 || runtime.receivePaused()) {
+      // Not an empty poll: the endpoint is never asked.
+      endPoll(records);
+      FetcherSleep.sleep(Math.min(MAX_PAUSE_MS, fetchTimeoutMs));
+      return false;
     }
-
-    long timeoutMs = settings.receiveTimeout().toMillis();
-    List<AckRecord<R>> records = new ArrayList<>();
-    Exchange exchange = runtime.receiveWithRetries(timeoutMs);
-    long pollTimestamp = exchange != null ? nextPollTimestamp() : 0;
-    while (exchange != null) {
-      records.add(new AckRecord<>(convert(exchange, pollTimestamp), exchange, pollTimestamp));
-      if (records.size() >= Math.min(capacity, MAX_BATCH) || runtime.receivePaused()) {
-        break;
-      }
-      exchange = runtime.receiveNoWait(settings.endpointUri());
+    if (pollTimestamp == PollClock.NONE) {
+      // Handed over before the receive, which may take the whole timeout.
+      pollTimestamp = clock.next();
+      records.add(AckRecord.pollStart(pollTimestamp));
+      return false;
     }
-    if (!records.isEmpty() && settings.pollWatermarks()) {
-      records.add(AckRecord.endOfPoll(pollTimestamp));
-    }
-
+    int received = receive(capacity, records);
     // A failed or skipped receive isn't an empty poll: the endpoint never answered.
     boolean answered = runtime.receiveAnswered();
-    emptyPolls = records.isEmpty() && answered ? emptyPolls + 1 : 0;
-    Set<String> finished =
-        settings.isBounded() && emptyPolls >= settings.stopAfterEmptyPolls()
-            ? Set.of(split.splitId())
-            : Set.of();
-    if (!finished.isEmpty()) {
+    if (answered || received > 0) {
+      endPoll(records);
+    }
+    emptyPolls = received == 0 && answered ? emptyPolls + 1 : 0;
+    boolean finished = settings.isBounded() && emptyPolls >= settings.stopAfterEmptyPolls();
+    if (finished) {
       LOG.info(
           "No exchanges from {} after {} receives, finishing", settings.endpointUri(), emptyPolls);
-      split = null;
     }
-    return new RecordsBySplits<>(
-        records.isEmpty() ? Map.of() : Map.of(CamelSplitEnumerator.SPLIT_ID, records), finished);
+    return finished;
   }
 
-  /** Wall-clock time, kept strictly increasing so every poll has its own timestamp. */
-  private long nextPollTimestamp() {
-    lastPollTimestamp = Math.max(System.currentTimeMillis(), lastPollTimestamp + 1);
-    return lastPollTimestamp;
-  }
-
-  private R convert(Exchange exchange, long pollTimestamp) {
-    try {
-      OUT value = settings.source().map(exchange);
-      if (value == null) {
-        droppedRecords.inc();
-        return null;
+  /** Waits for one exchange, then takes what else is ready. Returns how many it received. */
+  private int receive(int capacity, List<AckRecord<R>> records) throws IOException {
+    int received = 0;
+    Exchange exchange = runtime.receive(fetchTimeoutMs);
+    while (exchange != null) {
+      records.add(AckRecord.record(convert(exchange), exchange, pollTimestamp));
+      received++;
+      if (received >= Math.min(capacity, MAX_BATCH) || runtime.receivePaused()) {
+        break;
       }
-      return settings
-          .converter()
-          .convert(value, new RecordContext(pollTimestamp, exchange, EXCHANGE_ROW));
-    } catch (Exception e) {
-      failedRecords.inc();
-      LOG.warn(
-          "Skipping exchange {} from {} that failed to map or convert. Payload: {}",
-          exchange.getExchangeId(),
-          settings.endpointUri(),
-          truncatedPayload(exchange),
-          e);
-      return null;
+      exchange = runtime.receiveNoWait();
+    }
+    return received;
+  }
+
+  private void endPoll(List<AckRecord<R>> records) {
+    if (pollTimestamp != PollClock.NONE) {
+      records.add(AckRecord.pollEnd(pollTimestamp));
+      pollTimestamp = PollClock.NONE;
     }
   }
 
-  private RecordsWithSplitIds<AckRecord<R>> waitForAcks() {
+  private R convert(Exchange exchange) throws IOException {
+    return mapper.mapAndConvert(
+        exchange,
+        new RecordContext(pollTimestamp, exchange, EXCHANGE_ROW),
+        () ->
+            "exchange "
+                + exchange.getExchangeId()
+                + " from "
+                + settings.endpointUri()
+                + ", payload: "
+                + payload(exchange));
+  }
+
+  private void warnFull() {
     if (!warnedFull) {
       LOG.warn(
           "{} exchanges are waiting for a checkpoint, pausing receive. "
@@ -154,49 +147,13 @@ final class AckSplitReader<OUT, R> implements SplitReader<AckRecord<R>, AckSplit
           runtime.unacked());
       warnedFull = true;
     }
-    return pause();
   }
 
-  /** Waits a moment without receiving. Not an empty poll: the endpoint was never asked. */
-  private RecordsWithSplitIds<AckRecord<R>> pause() {
+  private static String payload(Exchange exchange) {
     try {
-      Thread.sleep(Math.min(MAX_PAUSE_MS, settings.receiveTimeout().toMillis()));
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
-    return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
-  }
-
-  private static String truncatedPayload(Exchange exchange) {
-    try {
-      String body = exchange.getMessage().getBody(String.class);
-      if (body == null || body.length() <= MAX_LOGGED_PAYLOAD) {
-        return body;
-      }
-      return body.substring(0, MAX_LOGGED_PAYLOAD) + "...";
+      return RecordMapper.truncated(exchange.getMessage().getBody(String.class));
     } catch (Exception e) {
       return "<unreadable: " + e + ">";
     }
-  }
-
-  @Override
-  public void handleSplitsChanges(SplitsChange<AckSplit> splitsChanges) {
-    if (!(splitsChanges instanceof SplitsAddition)) {
-      throw new UnsupportedOperationException(
-          "Unsupported splits change " + splitsChanges.getClass());
-    }
-    for (AckSplit added : splitsChanges.splits()) {
-      split = added;
-    }
-  }
-
-  @Override
-  public void wakeUp() {
-    // fetch() blocks for at most the receive timeout.
-  }
-
-  @Override
-  public void close() {
-    // The CamelContext belongs to the reader, which outlives this fetcher.
   }
 }

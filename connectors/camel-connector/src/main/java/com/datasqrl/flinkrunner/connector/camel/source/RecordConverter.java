@@ -22,7 +22,8 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 /**
  * Turns a mapped record into what the source emits. Runs on the fetcher thread after the user's
  * {@code map}. Returning {@code null} drops the record. Throwing is handled like a throwing {@code
- * map}: the record is logged, counted as failed, and still counts as consumed.
+ * map}, as the {@link RecordFailureHandler} says: the record is counted as failed, then skipped
+ * with a log line, in which case it still counts as consumed, or the job fails.
  */
 @Internal
 public interface RecordConverter<OUT, R> extends Serializable {

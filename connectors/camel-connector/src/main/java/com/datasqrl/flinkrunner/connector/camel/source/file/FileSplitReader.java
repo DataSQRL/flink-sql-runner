@@ -16,23 +16,16 @@
 package com.datasqrl.flinkrunner.connector.camel.source.file;
 
 import com.datasqrl.flinkrunner.camel.FileSource;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
+import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitReader;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordContext;
+import com.datasqrl.flinkrunner.connector.camel.source.RecordMapper;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollClock;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import org.apache.flink.connector.base.source.reader.RecordsBySplits;
-import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
-import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
-import org.apache.flink.metrics.Counter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,16 +38,22 @@ import org.slf4j.LoggerFactory;
  * first lists all versions without reading them; if the set differs from the last unit's, every
  * file of the listing is read at one T.
  *
+ * <p>A poll's start is handed to the emitter in a fetch of its own, before the listing, and its end
+ * once the listing is through, unless a unit is still open.
+ *
  * <p>After a restore, a unit that was half emitted at the checkpoint is re-read from the start with
  * the same T, before anything else. The fetcher runs ahead of the emitter, so it keeps its own copy
  * of the seen-set, which also holds every version received but not yet fully emitted.
+ *
+ * <p>A record that {@code map} throws on is skipped or fails the job, as the source is set up. A
+ * file that {@code records} can't parse always fails the job, and the restart reads it again first:
+ * the job keeps failing until the file is fixed or removed.
  */
-final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, FileSplit> {
+final class FileSplitReader<OUT, IN, R> extends CamelSplitReader<FileRecord<R>, FileSplit> {
 
   private static final Logger LOG = LoggerFactory.getLogger(FileSplitReader.class);
 
   private static final int MAX_BATCH = 500;
-  private static final int MAX_LOGGED_RECORD = 500;
 
   private enum Phase {
     /** Waiting for the next poll. */
@@ -70,17 +69,15 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
   private final FileSettings<OUT, IN, R> settings;
   private final FileSource<OUT, IN> source;
   private final FileLister lister;
+  private final RecordMapper<IN, OUT, R> mapper;
   private final boolean listingUnits;
-  private final Counter droppedRecords;
-  private final Counter failedRecords;
 
-  private String splitId;
   private PollClock clock;
 
-  /** Versions seen or being read, with the last time a listing contained them. */
-  private final Map<String, Long> known = new HashMap<>();
+  /** Versions seen or being read. */
+  private SeenSet known;
 
-  private long lastUnitRows = -1;
+  private long lastUnitRows = FileSplit.NO_UNIT_ROWS;
   private long resumeT = PollClock.NONE;
   private String resumeKey;
 
@@ -104,45 +101,59 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
 
   FileSplitReader(
       FileSettings<OUT, IN, R> settings,
+      CamelRuntime runtime,
       FileLister lister,
-      Counter droppedRecords,
-      Counter failedRecords) {
+      RecordMapper<IN, OUT, R> mapper) {
+    super(runtime, settings.common().fetchTimeout());
     this.settings = settings;
     this.source = settings.source();
     this.lister = lister;
+    this.mapper = mapper;
     this.listingUnits = settings.snapshotUnit() == CamelFileSource.SnapshotUnit.LISTING;
-    this.droppedRecords = droppedRecords;
-    this.failedRecords = failedRecords;
   }
 
   @Override
-  public RecordsWithSplitIds<FileRecord<R>> fetch() throws IOException {
-    if (splitId == null) {
-      return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
+  protected void open(FileSplit split) {
+    known = new SeenSet(split.seen(), settings.unitReplacesSeen());
+    lastUnitRows = split.lastUnitRows();
+    clock = new PollClock(split.lastT(), split.unitT());
+    resumeT = split.unitT();
+    resumeKey = listingUnits ? null : split.unitKey();
+    if (!listingUnits && resumeT != PollClock.NONE && resumeKey == null) {
+      // A unit started without a file can't be resumed; nothing of it was emitted.
+      resumeT = PollClock.NONE;
     }
-    List<FileRecord<R>> records = new ArrayList<>();
+    LOG.info(
+        "Reading {} in file mode, {} versions seen{}",
+        settings.location(),
+        known.versions().size(),
+        resumeT != PollClock.NONE ? ", resuming the unit at " + resumeT : "");
+  }
+
+  @Override
+  protected boolean fetch(List<FileRecord<R>> records) throws IOException {
     boolean finished =
         switch (phase) {
-          case IDLE -> startPoll();
+          case IDLE -> startPoll(records);
           case PROBING -> probe(records);
           case LISTING -> listNext(records);
           case READING -> read(records);
         };
-    String id = splitId;
     if (finished) {
       LOG.info("Completed the single listing of a bounded file source, finishing");
-      splitId = null;
     }
-    return new RecordsBySplits<>(
-        records.isEmpty() ? Map.of() : Map.of(id, records), finished ? Set.of(id) : Set.of());
+    return finished;
   }
 
-  private boolean startPoll() {
-    long wait = nextPollAt - System.currentTimeMillis();
-    if (wait > 0) {
-      sleepQuietly(Math.min(wait, settings.poll().fetchTimeout().toMillis()));
+  private boolean startPoll(List<FileRecord<R>> records) {
+    if (!waitUntil(nextPollAt, fetchTimeoutMs)) {
       return false;
     }
+    // Handed over before the listing. A unit that is open or resumed keeps its timestamp, so the
+    // poll starts there; every new unit of the poll gets a later one.
+    long earliestT =
+        unitT != PollClock.NONE ? unitT : resumeT != PollClock.NONE ? resumeT : clock.next();
+    records.add(FileRecord.pollStart(earliestT));
     lister.startListing();
     phase = listingUnits ? Phase.PROBING : Phase.LISTING;
     return false;
@@ -159,11 +170,11 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
     }
     Set<String> listing = lister.listed();
     if (unitT == PollClock.NONE && resumeT == PollClock.NONE) {
-      if (listing.isEmpty() || listing.equals(known.keySet())) {
-        if (listing.isEmpty() && !known.isEmpty()) {
+      if (listing.isEmpty() || listing.equals(known.versions())) {
+        if (listing.isEmpty() && !known.versions().isEmpty()) {
           LOG.warn("The listing of {} is empty, keeping the last snapshot", settings.location());
         }
-        return pollDone(nextPollAt());
+        return pollDone(nextPollAt(), records);
       }
       unitT = clock.next();
       unitRows = 0;
@@ -194,7 +205,7 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
     if (listingUnits) {
       unitRead.add(next.key());
     } else {
-      known.put(next.key(), System.currentTimeMillis());
+      known.unitRead(Set.of(next.key()), System.currentTimeMillis());
       if (resumeKey != null) {
         unitT = resumeT;
         resumeKey = null;
@@ -214,7 +225,7 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
       return !unitKeys.contains(key) || unitRead.contains(key);
     }
     // After a restore, the half-emitted file comes first.
-    return resumeKey != null ? !resumeKey.equals(key) : known.containsKey(key);
+    return resumeKey != null ? !resumeKey.equals(key) : known.contains(key);
   }
 
   private boolean listingDone(List<FileRecord<R>> records) throws IOException {
@@ -230,17 +241,15 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
             unitKeys.size(),
             unitT,
             missing);
-        return pollDone(nextRetryAt());
+        return pollDone(nextRetryAt(), records);
       }
       checkRowRatio(unitRows);
       records.add(FileRecord.unitEnd(unitT, Set.copyOf(unitKeys), unitRows, now));
-      known.clear();
-      unitKeys.forEach(key -> known.put(key, now));
+      known.unitRead(unitKeys, now);
       lastUnitRows = unitRows;
       unitT = PollClock.NONE;
-      return pollDone(nextPollAt());
+      return pollDone(nextPollAt(), records);
     }
-
     if (resumeKey != null) {
       LOG.warn(
           "{} was half read at {} but is no longer listed. Its rows at that timestamp "
@@ -256,21 +265,22 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
     }
     Set<String> listed = lister.listed();
     records.add(FileRecord.listed(listed, now));
-    for (String key : listed) {
-      known.computeIfPresent(key, (k, lastListed) -> now);
-    }
-    known.values().removeIf(lastListed -> lastListed < now - settings.seenRetention().toMillis());
-    return pollDone(nextPollAt());
+    known.listed(listed, now, settings.seenRetention().toMillis());
+    return pollDone(nextPollAt(), records);
   }
 
   /**
    * Ends the poll, with the next one at {@code nextPollAt}. Returns whether the split is finished.
    */
-  private boolean pollDone(long nextPollAt) {
+  private boolean pollDone(long nextPollAt, List<FileRecord<R>> records) {
     phase = Phase.IDLE;
     boolean unitOpen = unitT != PollClock.NONE;
-    if (settings.poll().bounded() && !unitOpen) {
-      return true;
+    if (!unitOpen) {
+      // An open unit still has rows to come at its timestamp, so the source stays active.
+      records.add(FileRecord.pollEnd());
+      if (settings.poll().bounded()) {
+        return true;
+      }
     }
     this.nextPollAt = nextPollAt;
     return false;
@@ -282,9 +292,7 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
 
   private long nextRetryAt() {
     // A bounded run ignores the poll schedule, but must not spin on a file that isn't ready.
-    return settings.poll().bounded()
-        ? System.currentTimeMillis() + settings.poll().fetchTimeout().toMillis()
-        : nextPollAt();
+    return settings.poll().bounded() ? System.currentTimeMillis() + fetchTimeoutMs : nextPollAt();
   }
 
   private void openFile(FileLister.ListedFile next) throws IOException {
@@ -329,26 +337,11 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
     return false;
   }
 
-  private R convert(IN raw) {
-    try {
-      OUT value = source.map(raw);
-      if (value == null) {
-        droppedRecords.inc();
-        return null;
-      }
-      return settings
-          .converter()
-          .convert(value, new RecordContext(unitT, file.exchange(), fileRows));
-    } catch (Exception e) {
-      failedRecords.inc();
-      LOG.warn(
-          "Skipping row {} of {} that failed to map or convert. Record: {}",
-          fileRows,
-          file.name(),
-          truncated(raw),
-          e);
-      return null;
-    }
+  private R convert(IN raw) throws IOException {
+    return mapper.mapAndConvert(
+        raw,
+        new RecordContext(unitT, file.exchange(), fileRows),
+        () -> "row " + fileRows + " of " + file.name() + ": " + RecordMapper.truncated(raw));
   }
 
   private void checkRowRatio(long rows) throws IOException {
@@ -389,51 +382,6 @@ final class FileSplitReader<OUT, IN, R> implements SplitReader<FileRecord<R>, Fi
         LOG.debug("Failed to close {}", resource, e);
       }
     }
-  }
-
-  private static String truncated(Object raw) {
-    String text = String.valueOf(raw);
-    return text.length() <= MAX_LOGGED_RECORD ? text : text.substring(0, MAX_LOGGED_RECORD) + "...";
-  }
-
-  private static void sleepQuietly(long millis) {
-    try {
-      Thread.sleep(millis);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
-  }
-
-  @Override
-  public void handleSplitsChanges(SplitsChange<FileSplit> splitsChanges) {
-    if (!(splitsChanges instanceof SplitsAddition)) {
-      throw new UnsupportedOperationException(
-          "Unsupported splits change " + splitsChanges.getClass());
-    }
-    for (FileSplit split : splitsChanges.splits()) {
-      splitId = split.splitId();
-      known.clear();
-      known.putAll(split.seen());
-      lastUnitRows = split.lastUnitRows();
-      clock = new PollClock(split.lastT());
-      resumeT = split.unitT();
-      resumeKey = listingUnits ? null : split.unitKey();
-      clock.observe(resumeT);
-      if (!listingUnits && resumeT != PollClock.NONE && resumeKey == null) {
-        // A unit started without a file can't be resumed; nothing of it was emitted.
-        resumeT = PollClock.NONE;
-      }
-      LOG.info(
-          "Reading {} in file mode, {} versions seen{}",
-          settings.location(),
-          known.size(),
-          resumeT != PollClock.NONE ? ", resuming the unit at " + resumeT : "");
-    }
-  }
-
-  @Override
-  public void wakeUp() {
-    // fetch() blocks for at most the fetch timeout, plus one Camel call.
   }
 
   @Override
