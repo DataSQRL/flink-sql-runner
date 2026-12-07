@@ -59,9 +59,6 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class CamelFileSourceIT {
 
-  private static final Duration QUIET_BEFORE_FIRST_FILE = Duration.ofSeconds(1);
-  private static final Duration BETWEEN_FILES = Duration.ofMillis(800);
-
   @TempDir Path dir;
 
   @Test
@@ -362,9 +359,9 @@ class CamelFileSourceIT {
               1,
               () -> {
                 content.set("b\n");
-                awaitCollected(2);
+                PolledRecords.awaitCollected(2);
                 content.set("a\n");
-                awaitCollected(3);
+                PolledRecords.awaitCollected(3);
                 content.set("c\n");
               });
 
@@ -381,12 +378,14 @@ class CamelFileSourceIT {
   @Test
   void givenSecondInput_whenReadingWithWatermarks_thenIdleBetweenPollsAndNoRowIsLate()
       throws Exception {
+    PolledRecords.resetCollected();
     Thread writer =
         new Thread(
             () -> {
-              sleep(QUIET_BEFORE_FIRST_FILE.toMillis());
+              // The location stays empty until the operator's watermark has moved without it.
+              PolledRecords.awaitOperatorWatermark();
               writeFile("a.txt", "a1", "a2");
-              sleep(BETWEEN_FILES.toMillis());
+              PolledRecords.awaitCollected(2);
               writeFile("b.txt", "b1");
             });
     writer.setDaemon(true);
@@ -554,16 +553,9 @@ class CamelFileSourceIT {
   private static Thread afterRecords(int count, Runnable action) {
     return new Thread(
         () -> {
-          awaitCollected(count);
+          PolledRecords.awaitCollected(count);
           action.run();
         });
-  }
-
-  private static void awaitCollected(int count) {
-    long deadline = System.currentTimeMillis() + 60_000;
-    while (PolledRecords.collectedSoFar() < count && System.currentTimeMillis() < deadline) {
-      sleep(20);
-    }
   }
 
   private void writeFile(String name, String... lines) {

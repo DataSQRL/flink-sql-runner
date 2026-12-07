@@ -27,6 +27,9 @@ import org.apache.camel.Exchange;
  * set up to. Dropped and skipped exchanges are still acknowledged once a checkpoint covering them
  * completes, so they are not redelivered forever.
  *
+ * <p>An exchange waits for that checkpoint without its body, which is dropped once {@code map}
+ * returns, so a record must not keep the exchange to read the body later.
+ *
  * @param <OUT> the emitted record
  */
 public interface AckSource<OUT> extends Serializable {

@@ -25,7 +25,8 @@ record AckSettings<OUT, R>(
     SourceSettings<OUT, R> common,
     String endpointUri,
     int maxPending,
-    int stopAfterEmptyPolls)
+    int stopAfterEmptyPolls,
+    CamelAckSource.UnverifiedComponent unverifiedComponent)
     implements Serializable {
 
   /** A bounded source finishes after this many receives in a row return nothing. */

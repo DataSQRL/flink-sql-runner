@@ -64,6 +64,11 @@ public final class PollErrors implements PollingConsumerPollStrategy, ExceptionH
     return retry.enabled();
   }
 
+  /** How many failures in a row fail the job, here and for a commit after a checkpoint. */
+  int failuresBeforeGivingUp() {
+    return retry.failuresBeforeGivingUp();
+  }
+
   /** Called by Camel before each scheduled poll. Skips polls while backing off. */
   @Override
   public synchronized boolean begin(Consumer consumer, Endpoint endpoint) {
@@ -152,7 +157,7 @@ public final class PollErrors implements PollingConsumerPollStrategy, ExceptionH
 
   /** Called on the fetcher thread. Throwing fails the source reader, and with it the job. */
   synchronized void checkAttempts() throws IOException {
-    if (consecutiveFailures == 0 || consecutiveFailures < retry.maxAttempts()) {
+    if (consecutiveFailures < retry.failuresBeforeGivingUp()) {
       return;
     }
     if (!retry.enabled()) {

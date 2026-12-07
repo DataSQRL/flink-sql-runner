@@ -15,6 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.table;
 
+import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.ACK_UNVERIFIED_COMPONENT;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.COMPONENT_PREFIX;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.CURSOR_START;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.POLL_CRON;
@@ -27,6 +28,7 @@ import com.datasqrl.flinkrunner.camel.Bind;
 import com.datasqrl.flinkrunner.camel.FileSource;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelClasspath;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelContextFactory;
+import com.datasqrl.flinkrunner.connector.camel.source.ack.CamelAckSource;
 import com.datasqrl.flinkrunner.connector.camel.source.polling.PollSchedule;
 import com.google.auto.service.AutoService;
 import java.time.ZoneId;
@@ -99,6 +101,10 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
     CamelConnectorOptions.validateFor(source.mode(), tableOptions.keySet(), className);
     Map<String, String> componentOptions = componentOptions(tableOptions);
     requireComponents(source, className, componentOptions, classLoader);
+    if (source.mode() == SourceMode.ACK
+        && options.get(ACK_UNVERIFIED_COMPONENT) == CamelAckSource.UnverifiedComponent.FAIL) {
+      requireVerifiedComponent(source, className);
+    }
     if (context.getCatalogTable().getResolvedSchema().getPrimaryKey().isPresent()) {
       throw new ValidationException(
           "Camel source tables are append-only and declare no primary key. Declare keys"
@@ -177,6 +183,25 @@ public final class CamelDynamicTableFactory implements DynamicTableSourceFactory
         .ifPresent(
             scheme ->
                 requireComponent(scheme, "Camel source '" + className + "'", bound, classLoader));
+  }
+
+  /**
+   * An ack source's endpoint must name a component that is verified to commit only after a
+   * checkpoint. A component that a property placeholder names is only known to the reader, which
+   * checks again.
+   */
+  private static void requireVerifiedComponent(UserSource source, String className) {
+    endpoint(source)
+        .flatMap(CamelClasspath::scheme)
+        .filter(component -> !CamelAckSource.isVerified(component))
+        .ifPresent(
+            component -> {
+              throw new ValidationException(
+                  CamelAckSource.unverifiedComponent(component, "Camel source '" + className + "'")
+                      + " Set '"
+                      + ACK_UNVERIFIED_COMPONENT.key()
+                      + "' = 'allow' if the component commits when its exchange completes.");
+            });
   }
 
   private static void requireComponent(

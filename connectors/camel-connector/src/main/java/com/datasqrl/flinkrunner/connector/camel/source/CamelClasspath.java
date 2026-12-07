@@ -102,8 +102,8 @@ public final class CamelClasspath {
         + ".";
   }
 
-  /** A component is missing at runtime. Retrying can't help, so the source fails straight away. */
-  public static final class MissingComponentException extends IllegalStateException {
+  /** A component is missing at runtime. */
+  public static final class MissingComponentException extends UnrecoverableSourceException {
     public MissingComponentException(String name, String user) {
       super(missingComponent(name, user));
     }

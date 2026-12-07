@@ -15,6 +15,7 @@
  */
 package com.datasqrl.flinkrunner.connector.camel.source.ack;
 
+import com.datasqrl.flinkrunner.camel.Json;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelRuntime;
 import com.datasqrl.flinkrunner.connector.camel.source.CamelSplitReader;
 import com.datasqrl.flinkrunner.connector.camel.source.FetcherSleep;
@@ -104,7 +105,13 @@ final class AckSplitReader<OUT, R> extends CamelSplitReader<AckRecord<R>, AckSpl
     return finished;
   }
 
-  /** Waits for one exchange, then takes what else is ready. Returns how many it received. */
+  /**
+   * Waits for one exchange, then takes what else is ready. Returns how many it received.
+   *
+   * <p>With a scheduled-poll consumer, taking what is ready isn't instant: once nothing is left,
+   * the last receive waits the consumer's delay, which the endpoint setup keeps within the fetch
+   * timeout.
+   */
   private int receive(int capacity, List<AckRecord<R>> records) throws IOException {
     int received = 0;
     Exchange exchange = runtime.receive(fetchTimeoutMs);
@@ -127,16 +134,29 @@ final class AckSplitReader<OUT, R> extends CamelSplitReader<AckRecord<R>, AckSpl
   }
 
   private R convert(Exchange exchange) throws IOException {
-    return mapper.mapAndConvert(
-        exchange,
-        new RecordContext(pollTimestamp, exchange, EXCHANGE_ROW),
-        () ->
-            "exchange "
-                + exchange.getExchangeId()
-                + " from "
-                + settings.endpointUri()
-                + ", payload: "
-                + payload(exchange));
+    R value =
+        mapper.mapAndConvert(
+            exchange,
+            new RecordContext(pollTimestamp, exchange, EXCHANGE_ROW),
+            () ->
+                "exchange "
+                    + exchange.getExchangeId()
+                    + " from "
+                    + settings.endpointUri()
+                    + ", payload: "
+                    + payload(exchange));
+    releasePayload(exchange);
+    return value;
+  }
+
+  /**
+   * Drops the message body and what was parsed from it. The exchange waits for a checkpoint, up to
+   * {@code maxPending} of them at a time, and acknowledging it only takes its completion callbacks,
+   * headers and properties.
+   */
+  static void releasePayload(Exchange exchange) {
+    exchange.getMessage().setBody(null);
+    Json.discardBody(exchange);
   }
 
   private void warnFull() {

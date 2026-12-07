@@ -52,4 +52,9 @@ public final class Json {
     }
     return parsed;
   }
+
+  /** Drops the tree that {@link #body(Exchange)} keeps on the exchange. */
+  public static void discardBody(Exchange exchange) {
+    exchange.removeProperty(PARSED_BODY_PROPERTY);
+  }
 }

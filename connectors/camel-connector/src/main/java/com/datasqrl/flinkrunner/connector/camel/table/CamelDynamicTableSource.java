@@ -17,6 +17,7 @@ package com.datasqrl.flinkrunner.connector.camel.table;
 
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.ACK_EMPTY_POLLS;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.ACK_MAX_PENDING;
+import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.ACK_UNVERIFIED_COMPONENT;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.CURSOR_LOOKBACK;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.CURSOR_RESET;
 import static com.datasqrl.flinkrunner.connector.camel.table.CamelConnectorOptions.FETCH_TIMEOUT;
@@ -123,7 +124,8 @@ final class CamelDynamicTableSource
       case ACK -> {
         CamelAckSource.Builder<Object, RowData> builder =
             common(CamelAckSource.builder((AckSource<Object>) instance, converter, type))
-                .maxPending(options.get(ACK_MAX_PENDING));
+                .maxPending(options.get(ACK_MAX_PENDING))
+                .unverifiedComponent(options.get(ACK_UNVERIFIED_COMPONENT));
         if (bounded) {
           builder.stopAfterEmptyPolls(options.get(ACK_EMPTY_POLLS));
         }

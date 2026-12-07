@@ -24,5 +24,8 @@ CREATE TABLE orders (
 ) WITH (
   'connector' = 'camel',
   'source.class' = 'sample.camel.Orders',
-  'ack.max-pending' = '1000'
+  'ack.max-pending' = '1000',
+  -- SQS is expected to delete a message when its exchange completes, but the connector has no
+  -- failover test for it.
+  'ack.unverified-component' = 'allow'
 );

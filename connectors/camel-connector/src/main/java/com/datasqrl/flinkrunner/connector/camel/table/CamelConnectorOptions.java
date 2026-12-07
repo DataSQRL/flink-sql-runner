@@ -20,6 +20,7 @@ import static com.datasqrl.flinkrunner.connector.camel.table.SourceMode.CURSOR;
 import static com.datasqrl.flinkrunner.connector.camel.table.SourceMode.FILE;
 
 import com.datasqrl.flinkrunner.connector.camel.source.RecordFailureHandler;
+import com.datasqrl.flinkrunner.connector.camel.source.ack.CamelAckSource;
 import com.datasqrl.flinkrunner.connector.camel.source.file.CamelFileSource;
 import java.time.Duration;
 import java.util.EnumSet;
@@ -166,6 +167,15 @@ public final class CamelConnectorOptions {
               "With 'scan.bounded', the source finishes after this many receives in a row return"
                   + " nothing.");
 
+  public static final ConfigOption<CamelAckSource.UnverifiedComponent> ACK_UNVERIFIED_COMPONENT =
+      ConfigOptions.key("ack.unverified-component")
+          .enumType(CamelAckSource.UnverifiedComponent.class)
+          .defaultValue(CamelAckSource.UnverifiedComponent.FAIL)
+          .withDescription(
+              "What to do when the endpoint's component isn't verified to commit a message only"
+                  + " after its checkpoint: 'fail', or 'allow' for a component that commits when"
+                  + " its exchange completes.");
+
   public static final ConfigOption<String> FILE_READY =
       ConfigOptions.key("file.ready")
           .stringType()
@@ -253,6 +263,7 @@ public final class CamelConnectorOptions {
     modes.put(CURSOR_LOOKBACK, EnumSet.of(CURSOR));
     modes.put(ACK_MAX_PENDING, EnumSet.of(ACK));
     modes.put(ACK_EMPTY_POLLS, EnumSet.of(ACK));
+    modes.put(ACK_UNVERIFIED_COMPONENT, EnumSet.of(ACK));
     modes.put(FILE_READY, EnumSet.of(FILE));
     modes.put(FILE_ORDER, EnumSet.of(FILE));
     modes.put(FILE_SNAPSHOT_UNIT, EnumSet.of(FILE));

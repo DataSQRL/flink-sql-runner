@@ -26,8 +26,10 @@ import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords;
 import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords.Polled;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordConverter;
 import com.datasqrl.flinkrunner.connector.camel.source.RecordFailureHandler;
+import com.datasqrl.flinkrunner.connector.camel.source.ack.CamelAckSource.UnverifiedComponent;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -66,8 +68,6 @@ class CamelAckSourceIT {
   private static final Duration FETCH_AHEAD_GRACE = Duration.ofMillis(500);
   private static final int EMPTY_POLLS = 3;
   private static final String NO_RESTARTS = "none";
-  private static final Duration QUIET_BEFORE_FIRST_FILE = Duration.ofSeconds(1);
-  private static final Duration BETWEEN_FILES = Duration.ofMillis(170);
   // A timer fires on its own thread once the source has started, which on a busy machine can take
   // longer than a few empty polls.
   private static final int TIMER_EMPTY_POLLS = 25;
@@ -95,17 +95,20 @@ class CamelAckSourceIT {
     // A receive waits longer than the second input's watermark trails the wall clock, and the
     // files arrive at any time within one.
     Duration fetchTimeout = PolledRecords.CLOCK_LAG.multipliedBy(3);
+    PolledRecords.resetCollected();
     Thread writer =
         new Thread(
             () -> {
-              try {
-                Thread.sleep(QUIET_BEFORE_FIRST_FILE.toMillis());
-                for (int i = 0; i < files; i++) {
+              // The queue stays empty until the operator's watermark has moved without it, and
+              // each file arrives once the poll before it is over.
+              PolledRecords.awaitOperatorWatermark();
+              for (int i = 0; i < files; i++) {
+                try {
                   writeFile("late-" + i + ".txt", "record-" + i);
-                  Thread.sleep(BETWEEN_FILES.toMillis());
+                } catch (IOException e) {
+                  throw new UncheckedIOException(e);
                 }
-              } catch (IOException | InterruptedException e) {
-                Thread.currentThread().interrupt();
+                PolledRecords.awaitCollected(i + 1);
               }
             });
     writer.setDaemon(true);
@@ -266,6 +269,7 @@ class CamelAckSourceIT {
     CamelAckSource<String> source =
         configured(
             CamelAckSource.builder(new TimerCounter())
+                .unverifiedComponent(UnverifiedComponent.ALLOW)
                 .componentOptions(Map.of("timer.includeMetadata", "true")),
             TIMER_EMPTY_POLLS);
 
@@ -276,7 +280,9 @@ class CamelAckSourceIT {
   void givenUnknownComponentOption_whenRunning_thenTheJobFails() {
     CamelAckSource<String> source =
         configured(
-            CamelAckSource.builder(new TimerCounter()).componentOptions(Map.of("timer.nope", "1")));
+            CamelAckSource.builder(new TimerCounter())
+                .unverifiedComponent(UnverifiedComponent.ALLOW)
+                .componentOptions(Map.of("timer.nope", "1")));
 
     Throwable failure = catchThrowable(() -> run(source, false));
     assertThat(failure).isInstanceOf(Exception.class);
@@ -289,10 +295,27 @@ class CamelAckSourceIT {
   }
 
   @Test
+  void givenUnverifiedComponent_whenRunningWithoutAllowingIt_thenTheJobFails() {
+    CamelAckSource<String> source = configured(CamelAckSource.builder(new TimerCounter()));
+    Configuration noRestarts = new Configuration();
+    noRestarts.set(RestartStrategyOptions.RESTART_STRATEGY, NO_RESTARTS);
+
+    assertThatThrownBy(() -> run(source, false, noRestarts, stream -> stream))
+        .satisfies(
+            e ->
+                assertThat(
+                        ExceptionUtils.findThrowableWithMessage(
+                            e, "Camel component 'timer', read by"))
+                    .as(ExceptionUtils.stringifyException(e))
+                    .isPresent());
+  }
+
+  @Test
   void givenMaxPending_whenNothingIsAcknowledged_thenCamelFetchAheadIsBounded() throws Exception {
     PushingComponent.PUSHED.set(0);
     CamelAckSource<String> source =
         CamelAckSource.builder(new Pushed())
+            .unverifiedComponent(UnverifiedComponent.ALLOW)
             .fetchTimeout(Duration.ofMillis(200))
             .maxPending(MAX_PENDING)
             .build();
