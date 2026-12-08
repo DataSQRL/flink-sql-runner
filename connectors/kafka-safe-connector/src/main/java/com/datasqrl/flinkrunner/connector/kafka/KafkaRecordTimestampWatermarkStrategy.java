@@ -347,12 +347,13 @@ public final class KafkaRecordTimestampWatermarkStrategy implements WatermarkStr
       if (recordCount == 1
           && config.idleAdvanceTimeoutMillis() > 0
           && (wasMarkedIdle || idleAdvanceReadinessChecker.isReady(lastRecordWallClockMillis))) {
-        // Flink 2.3.0 reports this source subtask active again only along with a watermark that
-        // moves its watermark forward (FLINK-40504), and reports it idle while none of its splits
-        // has emitted one. Downstream operators would then learn that it is active from the same
-        // watermark that releases this row, and a parallel operator could forward that watermark
-        // ahead of the row. A watermark just below the row makes the subtask active first. It
-        // cannot pass a later row of the partition: the broker timestamps them as they arrive.
+        // A split that was marked idle has just turned this source subtask active again above
+        // (FLINK-40504, from Flink 2.3.1 on). Any other split, such as one assigned while the
+        // subtask was reported idle, does so only with a watermark. Left to its next one,
+        // downstream operators would learn that the subtask is active from the same watermark
+        // that releases this row, and a parallel operator could forward that watermark ahead of
+        // the row. A watermark just below the row makes the subtask active first. It cannot pass
+        // a later row of the partition: the broker timestamps them as they arrive.
         emitIfHigher(output, eventTimestamp - calculateOutOfOrdernessMillis() - 1);
       }
 
