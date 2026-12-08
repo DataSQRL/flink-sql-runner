@@ -118,6 +118,29 @@ class SafeKafkaDynamicSourceTest {
                                 42L, StringData.fromString("Ada"), StringData.fromString("m")));
     }
 
+    @Test
+    void shouldReadHeaderListMetadataWithDuplicateKeysInOrder() throws Exception {
+        var schema = createSchema(ALL_FIELDS, false, true, List.of("header-list"));
+        var record = new ConsumerRecord<>("topic", 0, 0L, bytes("42"), bytes("42,Ada"));
+        record.headers().add("trace", bytes("a")).add("trace", bytes("b")).add("empty", null);
+
+        var rows = new ArrayList<RowData>();
+        schema.deserialize(record, new ListCollector<>(rows));
+
+        assertThat(rows).hasSize(1);
+        var headers = rows.get(0).getArray(2);
+        var read = new ArrayList<String>();
+        for (int i = 0; i < headers.size(); i++) {
+            var header = headers.getRow(i, 2);
+            var value =
+                    header.isNullAt(1)
+                            ? null
+                            : new String(header.getBinary(1), StandardCharsets.UTF_8);
+            read.add(header.getString(0) + "=" + value);
+        }
+        assertThat(read).containsExactly("trace=a", "trace=b", "empty=null");
+    }
+
     private static KafkaRecordDeserializationSchema<RowData> createSchema(
             int[] valueProjection, boolean upsertMode) {
         return createSchema(valueProjection, upsertMode, true);
@@ -266,7 +289,7 @@ class SafeKafkaDynamicSourceTest {
             int[] valueProjection,
             boolean upsertMode,
             boolean keyFieldsFromValue,
-            List<String> formatMetadataKeys) {
+            List<String> metadataKeys) {
         var source =
                 newSource(
                         valueProjection,
@@ -275,11 +298,17 @@ class SafeKafkaDynamicSourceTest {
                         new Properties(),
                         new SourceWatermarkConfig());
 
+        // The mocked value format lists no metadata, so a format key gets a STRING column.
+        var connectorMetadata = source.listReadableMetadata();
         var producedFields = new ArrayList<>(DataType.getFields(PHYSICAL_TYPE));
-        formatMetadataKeys.forEach(
-                key -> producedFields.add(DataTypes.FIELD(key, DataTypes.STRING())));
+        metadataKeys.forEach(
+                key ->
+                        producedFields.add(
+                                DataTypes.FIELD(
+                                        key,
+                                        connectorMetadata.getOrDefault(key, DataTypes.STRING()))));
         source.applyReadableMetadata(
-                formatMetadataKeys, DataTypes.ROW(producedFields.toArray(DataTypes.Field[]::new)));
+                metadataKeys, DataTypes.ROW(producedFields.toArray(DataTypes.Field[]::new)));
 
         var keyDeserialization =
                 new CsvDeserializationSchema(
