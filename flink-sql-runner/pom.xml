@@ -44,8 +44,8 @@
       <scope>provided</scope>
     </dependency>
 
-    <!-- FIXME: Required to compile the FLINK-40093 and FLINK-40505 patches,
-          remove when we updated to a Flink version that contains both fixes -->
+    <!-- FIXME: Required to compile the FLINK-40505 patch,
+          remove when we updated to a Flink version that contains the fix -->
     <dependency>
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-runtime</artifactId>
@@ -492,14 +492,6 @@
                   <artifact>org.apache.flink:flink-avro</artifact>
                   <excludes>
                     <exclude>org/apache/flink/formats/avro/AvroDeserializationSchema**</exclude>
-                  </excludes>
-                </filter>
-                <!-- Exclude original unpatched files that were modified in FLINK-40093. -->
-                <filter>
-                  <artifact>org.apache.flink:flink-runtime</artifact>
-                  <excludes>
-                    <exclude>org/apache/flink/runtime/metrics/groups/InternalSourceSplitMetricGroup</exclude>
-                    <exclude>org/apache/flink/streaming/api/operators/SourceOperator**</exclude>
                   </excludes>
                 </filter>
                 <!-- The jar runs in the Linux image and on developers' Macs, so drop only DuckDB's Windows native. -->

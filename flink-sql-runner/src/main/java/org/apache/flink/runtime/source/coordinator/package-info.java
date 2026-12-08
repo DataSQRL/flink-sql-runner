@@ -17,7 +17,7 @@
  */
 
 /**
- * Patched copy of {@link SourceCoordinator} from Flink 2.3.0 that fixes FLINK-40505, until the fix
+ * Patched copy of {@link SourceCoordinator} from Flink 2.3.1 that fixes FLINK-40505, until the fix
  * is released upstream.
  *
  * <p>A source coordinator forgets the watermarks it reported to its alignment group when it closes
