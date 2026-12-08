@@ -391,6 +391,9 @@ public class SafeUpsertKafkaDynamicTableFactory
                 ChangelogMode.newBuilder()
                         .addContainedKind(RowKind.UPDATE_AFTER)
                         .addContainedKind(RowKind.DELETE)
+                        // FIXME: Backport of FLINK-41533, remove this comment when we updated to a
+                        // Kafka connector version that contains the fix
+                        .keyOnlyDeletes(true)
                         .build();
 
         public DecodingFormatWrapper(
