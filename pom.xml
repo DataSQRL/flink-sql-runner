@@ -95,7 +95,7 @@
     <flink.cdc.version>3.7.0-2.2</flink.cdc.version>
     <http.conn.version>1.0.0-2.2</http.conn.version>
     <jdbc.conn.version>4.1.0-2.2</jdbc.conn.version>
-    <kafka.conn.version>5.0.0-2.2</kafka.conn.version>
+    <kafka.conn.version>5.1.0-2.3</kafka.conn.version>
 
     <!-- Dependency versions -->
     <assertj.version>3.27.7</assertj.version>
