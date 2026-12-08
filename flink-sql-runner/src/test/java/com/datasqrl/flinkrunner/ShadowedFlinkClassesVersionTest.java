@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 
 class ShadowedFlinkClassesVersionTest {
 
-  private static final String SHADOWED_FROM_FLINK_VERSION = "2.3.0";
+  private static final String SHADOWED_FROM_FLINK_VERSION = "2.3.1";
 
   private static final String RESYNC_INSTRUCTIONS =
       """

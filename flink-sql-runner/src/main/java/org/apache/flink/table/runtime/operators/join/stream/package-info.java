@@ -17,7 +17,7 @@
  */
 
 /**
- * Patched copy of {@link MiniBatchStreamingJoinOperator} from Flink 2.3.0 that fixes FLINK-41747,
+ * Patched copy of {@link MiniBatchStreamingJoinOperator} from Flink 2.3.1 that fixes FLINK-41747,
  * until the fix is released upstream.
  *
  * <p>{@code close()} clears the mini-batch buffers only if {@code open()} created them. Flink also
