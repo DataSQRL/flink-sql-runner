@@ -67,8 +67,8 @@
       <scope>provided</scope>
     </dependency>
 
-    <!-- FIXME: Required to compile the FLINK-41747 patch, which is repackaged into
-          flink-table-runtime for the image, remove when we updated to a Flink version that contains the fix -->
+    <!-- FIXME: Required to compile the FLINK-41747 and FLINK-29547 patches, which are repackaged into
+          flink-table-runtime for the image, remove when we updated to a Flink version that contains the fixes -->
     <dependency>
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-table-runtime</artifactId>
@@ -576,8 +576,8 @@
               </artifactItems>
             </configuration>
           </execution>
-          <!-- FIXME: Unpacks flink-table-runtime to repackage it with the FLINK-41747 patch,
-                remove when we updated to a Flink version that contains the fix -->
+          <!-- FIXME: Unpacks flink-table-runtime to repackage it with the FLINK-41747 and FLINK-29547 patches,
+                remove when we updated to a Flink version that contains the fixes -->
           <execution>
             <id>unpack-flink-table-runtime-without-patched-classes</id>
             <goals>
@@ -593,7 +593,7 @@
                   <type>jar</type>
                   <overWrite>true</overWrite>
                   <outputDirectory>${project.build.directory}/flink-table-runtime-temp</outputDirectory>
-                  <excludes>org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class</excludes>
+                  <excludes>org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class,org/apache/flink/table/data/conversion/ArrayObjectArrayConverter*.class</excludes>
                 </artifactItem>
               </artifactItems>
             </configuration>
@@ -726,8 +726,8 @@
             </configuration>
           </execution>
           <execution>
-            <!-- FIXME: Repackage flink-table-runtime with the FLINK-41747 patch, which the image puts in place
-                  of the original JAR, remove when we updated to a Flink version that contains the fix -->
+            <!-- FIXME: Repackage flink-table-runtime with the FLINK-41747 and FLINK-29547 patches, which the image
+                  puts in place of the original JAR, remove when we updated to a Flink version that contains the fixes -->
             <id>repack-flink-table-runtime</id>
             <goals>
               <goal>run</goal>
@@ -736,7 +736,7 @@
             <configuration>
               <target>
                 <copy failonerror="true" todir="${project.build.directory}/flink-table-runtime-temp">
-                  <fileset dir="${project.build.outputDirectory}" includes="org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class"/>
+                  <fileset dir="${project.build.outputDirectory}" includes="org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator*.class,org/apache/flink/table/data/conversion/ArrayObjectArrayConverter*.class"/>
                 </copy>
                 <jar basedir="${project.build.directory}/flink-table-runtime-temp" destfile="${project.build.directory}/flink-table-runtime-${flink.version}.jar" filesetmanifest="merge"/>
               </target>
