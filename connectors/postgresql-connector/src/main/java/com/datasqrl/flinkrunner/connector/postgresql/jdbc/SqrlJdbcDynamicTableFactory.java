@@ -39,6 +39,7 @@ import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.TA
 import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.URL;
 import static org.apache.flink.connector.jdbc.core.table.JdbcConnectorOptions.USERNAME;
 
+import com.datasqrl.flinkrunner.connector.postgresql.jdbc.SqrlPostgresOptions.OnConflictAction;
 import com.google.auto.service.AutoService;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -86,13 +87,29 @@ public class SqrlJdbcDynamicTableFactory implements DynamicTableSinkFactory {
     validateDataTypeWithJdbcDialect(
         config, context.getPhysicalRowDataType(), context.getClassLoader());
     var jdbcOptions = getJdbcOptions(config, context.getClassLoader());
+    var executionOptions = getJdbcExecutionOptions(config);
+    var dmlOptions =
+        getJdbcDmlOptions(
+            jdbcOptions, context.getPhysicalRowDataType(), context.getPrimaryKeyIndexes());
+
+    // sqrl: a flush keeps the newest row of each key for the timestamp conflict action
+    if (isTimestampUpsert(config, dmlOptions)) {
+      return new SqrlTimestampJdbcDynamicTableSink(
+          jdbcOptions, executionOptions, dmlOptions, context.getPhysicalRowDataType());
+    }
 
     return new JdbcDynamicTableSink(
-        jdbcOptions,
-        getJdbcExecutionOptions(config),
-        getJdbcDmlOptions(
-            jdbcOptions, context.getPhysicalRowDataType(), context.getPrimaryKeyIndexes()),
-        context.getPhysicalRowDataType());
+        jdbcOptions, executionOptions, dmlOptions, context.getPhysicalRowDataType());
+  }
+
+  /**
+   * Whether the sink writes with the upsert statement of {@link OnConflictAction#TIMESTAMP}, which
+   * needs a primary key and the PostgreSQL dialect.
+   */
+  private static boolean isTimestampUpsert(ReadableConfig config, JdbcDmlOptions dmlOptions) {
+    return config.get(SINK_ON_CONFLICT) == OnConflictAction.TIMESTAMP
+        && dmlOptions.getKeyFields().isPresent()
+        && dmlOptions.getDialect() instanceof SqrlPostgresDialect;
   }
 
   private static void validateDataTypeWithJdbcDialect(

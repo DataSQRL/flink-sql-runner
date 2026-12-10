@@ -399,6 +399,7 @@ The `sink.on-conflict.action` values map to the following PostgreSQL `ON CONFLIC
 - `update`: The existing row is overwritten with the incoming row (`ON CONFLICT (...) DO UPDATE SET ...`). This is the default.
 - `timestamp`: The existing row is overwritten only if the incoming row's `sink.on-conflict.timestamp-column` value is greater than or equal to the existing row's. 
   Otherwise, the conflicting insert is silently skipped, so out-of-order events do not roll back newer state.
+  Within one flush of the sink buffer, a row is not replaced by a later row of the same key with an older timestamp, so the flush writes the newest row of each key.
 - `ignore`: The existing row is kept, and the conflicting insert is silently skipped (`ON CONFLICT (...) DO NOTHING`).
 
 

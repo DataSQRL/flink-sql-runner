@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
+import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import org.apache.flink.connector.jdbc.core.database.dialect.AbstractDialect;
 import org.apache.flink.connector.jdbc.core.database.dialect.JdbcDialectConverter;
@@ -52,7 +53,7 @@ public class SqrlPostgresDialect extends AbstractDialect {
   private static final int MIN_DECIMAL_PRECISION = 1;
 
   private final OnConflictAction onConflictAction;
-  @Nullable private final String onConflictTimestampCol;
+  @Getter @Nullable private final String onConflictTimestampCol;
 
   @Override
   public JdbcDialectConverter getRowConverter(RowType rowType) {
