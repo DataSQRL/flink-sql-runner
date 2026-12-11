@@ -1,0 +1,204 @@
+/*
+ * Copyright © 2026 DataSQRL (contact@datasqrl.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.datasqrl.flinkrunner.stdlib.cel;
+
+import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
+import dev.cel.common.CelOptions;
+import dev.cel.common.CelValidationException;
+import dev.cel.common.types.SimpleType;
+import dev.cel.compiler.CelCompiler;
+import dev.cel.compiler.CelCompilerBuilder;
+import dev.cel.compiler.CelCompilerFactory;
+import dev.cel.parser.CelStandardMacro;
+import dev.cel.runtime.CelEvaluationException;
+import dev.cel.runtime.CelRuntime;
+import dev.cel.runtime.CelRuntimeFactory;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+import org.apache.flink.types.Row;
+
+/**
+ * Compiles CEL policies against the typed policy variables of a {@link CelEvaluatePlan} and
+ * evaluates them against input rows.
+ *
+ * <p>The variables and their types come from the plan, so a policy that reads an unknown column or
+ * compares values of different types fails when it compiles, not on each row. Each policy text
+ * compiles once: the result, a program or a compile error, is cached by the policy text. The cache
+ * keeps the {@value #COMPILED_POLICY_CACHE_SIZE} most recently used policies.
+ *
+ * <p>The CEL standard library has no clock function, so a policy reads time only from its input
+ * columns, and a replay gives the same result.
+ *
+ * <p>An evaluator is not thread-safe. Each parallel instance of {@link cel_evaluate} has its own.
+ */
+final class PolicyEvaluator {
+
+  static final int COMPILED_POLICY_CACHE_SIZE = 1000;
+
+  /**
+   * Lets an int column and a double literal, or the reverse, compare with each other. Without it,
+   * {@code amount >= 100} fails for a DOUBLE column, because {@code 100} is a CEL int.
+   */
+  private static final CelOptions CEL_OPTIONS =
+      CelOptions.current().enableHeterogeneousNumericComparisons(true).build();
+
+  /** Finds the names in a CEL compile error such as "undeclared reference to 'opens_at'". */
+  private static final Pattern UNDECLARED_REFERENCE =
+      Pattern.compile("undeclared reference to '([^']+)'");
+
+  private final List<PolicyVariable> policyVariables;
+  private final Map<String, String> unsupportedColumnTypes;
+  private final CelCompiler compiler;
+  private final CelRuntime runtime;
+  private final Map<String, CompiledPolicy> compiledPolicies;
+
+  /** The result of evaluating a policy against one row. */
+  record PolicyResult(Boolean matched, String error) {
+
+    /** The result of a row without a policy: nothing was evaluated, so nothing failed. */
+    static final PolicyResult NO_POLICY = new PolicyResult(null, null);
+
+    static PolicyResult of(boolean matched) {
+      return new PolicyResult(matched, null);
+    }
+
+    static PolicyResult failed(String error) {
+      return new PolicyResult(null, error);
+    }
+  }
+
+  /** A compiled policy: either a program to run, or the error that stopped the compilation. */
+  record CompiledPolicy(CelRuntime.Program program, String compileError) {}
+
+  /**
+   * @param unsupportedColumnTypes the input columns without a CEL type, mapped to their Flink type
+   */
+  PolicyEvaluator(
+      List<PolicyVariable> policyVariables, Map<String, String> unsupportedColumnTypes) {
+    this.policyVariables = policyVariables;
+    this.unsupportedColumnTypes = unsupportedColumnTypes;
+
+    var compilerBuilder = policyCompilerBuilder();
+    for (var policyVariable : policyVariables) {
+      compilerBuilder.addVar(
+          policyVariable.name(), CelTypeMapping.celType(policyVariable.columnType()).orElseThrow());
+    }
+    this.compiler = compilerBuilder.build();
+    this.runtime = CelRuntimeFactory.standardCelRuntimeBuilder().setOptions(CEL_OPTIONS).build();
+    this.compiledPolicies =
+        new LinkedHashMap<>(16, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, CompiledPolicy> eldest) {
+            return size() > COMPILED_POLICY_CACHE_SIZE;
+          }
+        };
+  }
+
+  /** The compiler settings that every policy uses: options, macros and a boolean result. */
+  private static CelCompilerBuilder policyCompilerBuilder() {
+    return CelCompilerFactory.standardCelCompilerBuilder()
+        .setOptions(CEL_OPTIONS)
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .setResultType(SimpleType.BOOL);
+  }
+
+  /** Only its parser is used, so it declares no variables. */
+  private static final CelCompiler GRAMMAR_PARSER = policyCompilerBuilder().build();
+
+  /**
+   * Checks only the grammar of a policy: returns the parse error, or null when the policy is valid
+   * CEL. It does not check names, types or the result type.
+   */
+  static String grammarError(String policy) {
+    try {
+      GRAMMAR_PARSER.parse(policy).getAst();
+      return null;
+    } catch (CelValidationException parseError) {
+      return parseError.getMessage();
+    }
+  }
+
+  /** Evaluates a policy against the policy variables of an input row. */
+  PolicyResult evaluate(String policy, Row input) {
+    if (policy == null) {
+      return PolicyResult.NO_POLICY;
+    }
+
+    var compiledPolicy = compiledPolicy(policy);
+    if (compiledPolicy.compileError() != null) {
+      return PolicyResult.failed(compiledPolicy.compileError());
+    }
+
+    try {
+      var policyResult = compiledPolicy.program().eval(celVariables(input));
+      if (policyResult instanceof Boolean matched) {
+        return PolicyResult.of(matched);
+      }
+      return PolicyResult.failed(
+          "The policy returned %s, but it must return a boolean."
+              .formatted(policyResult.getClass().getSimpleName()));
+    } catch (CelEvaluationException evaluationError) {
+      return PolicyResult.failed(evaluationError.getMessage());
+    }
+  }
+
+  /** Returns the cached compilation of a policy, and compiles it on first use. */
+  CompiledPolicy compiledPolicy(String policy) {
+    return compiledPolicies.computeIfAbsent(policy, this::compile);
+  }
+
+  private CompiledPolicy compile(String policy) {
+    try {
+      var abstractSyntaxTree = compiler.compile(policy).getAst();
+      return new CompiledPolicy(runtime.createProgram(abstractSyntaxTree), null);
+    } catch (CelValidationException compileError) {
+      return new CompiledPolicy(null, explainUnsupportedColumn(compileError.getMessage()));
+    } catch (CelEvaluationException programError) {
+      return new CompiledPolicy(null, programError.getMessage());
+    }
+  }
+
+  /**
+   * CEL reports a column without a CEL type as an unknown name. This puts the real reason, the
+   * column's Flink type, in front of the CEL error.
+   */
+  private String explainUnsupportedColumn(String celCompileError) {
+    var undeclaredReference = UNDECLARED_REFERENCE.matcher(celCompileError);
+    while (undeclaredReference.find()) {
+      var columnName = undeclaredReference.group(1);
+      var columnType = unsupportedColumnTypes.get(columnName);
+      if (columnType != null) {
+        return "Column '%s' has the type %s, which a CEL policy cannot read. Convert it in SQL before cel_evaluate, for example to a STRING.\n%s"
+            .formatted(columnName, columnType, celCompileError);
+      }
+    }
+    return celCompileError;
+  }
+
+  private Map<String, Object> celVariables(Row input) {
+    var celVariables = new HashMap<String, Object>(policyVariables.size() * 2);
+    for (var policyVariable : policyVariables) {
+      celVariables.put(
+          policyVariable.name(),
+          CelTypeMapping.celValue(
+              input.getField(policyVariable.columnIndex()), policyVariable.columnType()));
+    }
+    return celVariables;
+  }
+}

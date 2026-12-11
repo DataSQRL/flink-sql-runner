@@ -1,0 +1,136 @@
+# CEL Evaluate
+
+`cel_evaluate` is a Process Table Function (PTF). It evaluates the [CEL](https://cel.dev) policy of each row against the same row, and appends the result.
+
+Use it for rules that users add or change at runtime, such as access grants, approval rules or alert conditions. Store each policy as a CEL string in a versioned table, join it to the events with an event-time temporal join, and evaluate it with `cel_evaluate`:
+
+```sql
+IMPORT stdlib.cel.*;
+
+_ReadingPolicyCur := DISTINCT ReadingPolicy ON rule_set ORDER BY updated_at DESC;
+
+ReadingsWithPolicy := SELECT r.device, r.temp, r.status, r.event_time, p.policy
+  FROM Readings r
+  JOIN _ReadingPolicyCur FOR SYSTEM_TIME AS OF r.event_time AS p
+    ON p.rule_set = r.rule_set;
+
+ReadingResult := SELECT device, event_time, matched, error
+  FROM cel_evaluate(
+    input   => TABLE ReadingsWithPolicy,
+    policy  => DESCRIPTOR(policy),       -- exactly one STRING column
+    on_time => DESCRIPTOR(event_time));  -- required if the input has an event-time attribute
+```
+
+With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `matched = true`.
+
+## Policy variables
+
+Every input column except the policy column is a CEL variable with the same name. Its CEL type comes from its Flink type during planning:
+
+| Flink type | CEL type |
+|---|---|
+| `CHAR`, `VARCHAR` | `string` |
+| `BOOLEAN` | `bool` |
+| `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | `int` |
+| `FLOAT`, `DOUBLE`, `DECIMAL` | `double` |
+| `BINARY`, `VARBINARY` | `bytes` |
+| `TIMESTAMP`, `TIMESTAMP_LTZ` | `timestamp` (a `TIMESTAMP` is read as UTC) |
+| `DATE` | `timestamp` at midnight UTC: `2025-05-01` is `2025-05-01T00:00:00Z` |
+| `INTERVAL DAY TO SECOND` | `duration`: `INTERVAL '2' HOUR` is `duration("2h")` |
+| `ARRAY<T>` | `list(T)` |
+| `MAP<K, V>` with a string, integer or boolean key | `map(K, V)` |
+| `ROW` | `map(string, dyn)`, keyed by field name |
+
+- A nullable scalar column is a CEL wrapper type, so a policy can test it: `temp != null && temp > 80`. Without the test, a NULL value gives an evaluation error.
+- A nullable `ARRAY`, `MAP` or `ROW` column is `dyn`. A policy can test it with `== null`, but the compiler does not check its element types.
+- `TIMESTAMP` and `DATE` have no time zone, so they are read as UTC. A date column compares at midnight UTC, not at midnight in local time: `installed_on < timestamp("2025-06-01T00:00:00Z")`. To compare in another time zone, convert the column in SQL first.
+- Columns of other types, such as `TIME` and `INTERVAL YEAR TO MONTH`, are not variables, because CEL has no type for them. A policy that reads one fails with an error that names the column type, for example: `Column 'opens_at' has the type TIME(0), which a CEL policy cannot read. Convert it in SQL before cel_evaluate, for example to a STRING.`
+- An int and a double compare with each other: `amount >= 100` works for a `DOUBLE` column. In arithmetic, write a double literal with a double column: `amount + 1.0`.
+- The CEL standard library and its macros (`has`, `all`, `exists`, `exists_one`, `map`, `filter`) are available. CEL extensions are not enabled.
+- A policy has no clock function. It reads time only from its input columns, so a replay gives the same result.
+
+## Output
+
+The output contains all input columns, followed by these appended columns, followed by the framework's `rowtime` column when `on_time` is given:
+
+| Column | Type | Value |
+|---|---|---|
+| `matched` | `BOOLEAN` | The result of the policy. NULL when the policy fails or is NULL. |
+| `error` | `STRING` | Why the policy failed to compile or to evaluate. NULL otherwise. |
+
+| Case | `matched` | `error` |
+|---|---|---|
+| The policy returns a boolean | the boolean | NULL |
+| The policy does not compile, for example an unknown column or a type error | NULL | the compile error |
+| The evaluation fails, for example a comparison with a NULL value | NULL | the evaluation error |
+| The policy is NULL, for example no policy version matches a `LEFT JOIN` | NULL | NULL |
+
+A failed policy never fails the job. Filter or alert on `error IS NOT NULL` to find bad policies.
+
+## Planning errors
+
+The call fails during planning when:
+
+- `policy` names no column, more than one column, a missing column, or a column that is not a string.
+- The input already has a column named `matched` or `error`.
+- The input is not insert-only.
+- The input has an event-time attribute and `on_time` does not name it.
+
+## Check a policy before it is in force: `cel_check`
+
+`cel_evaluate` finds a bad policy only when a row uses it. `cel_check(policy, variables_type)` finds it when the policy is submitted. It is a scalar function: it compiles the policy and returns the compile error, or NULL when the policy is valid. It does not evaluate the policy.
+
+The second argument is a string literal with a Flink `ROW` type. Each field is a policy variable, with the same type mapping as above. Use the columns that `cel_evaluate` gets, without the policy column:
+
+```sql
+_PolicyChecked := SELECT *,
+    cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error
+  FROM PolicySubmission;
+
+_PolicyAccepted := SELECT * FROM _PolicyChecked WHERE policy_error IS NULL;
+
+_ReadingPolicyCur := DISTINCT _PolicyAccepted ON rule_set ORDER BY updated_at DESC;
+```
+
+| Policy | `cel_check` returns |
+|---|---|
+| `temp > 75 && status == "ACTIVE"` | NULL |
+| `tmp > 75` | `... undeclared reference to 'tmp' ...` |
+| `temp >` | `... mismatched input '<EOF>' ...` |
+| `temp > "high"` | `... found no matching overload for '_>_' ...` |
+| NULL | NULL, so a NULL policy passes, as in a SQL `CHECK` constraint |
+
+- Keep `variables_type` equal to the columns of the `cel_evaluate` input, without the policy column. If a column is missing from `variables_type`, `cel_check` rejects a policy that `cel_evaluate` accepts.
+- A rejected policy never reaches the versioned table, so the policy in force stays the last valid one.
+- Return `policy_error` to the submitter, for example in the API result or an audit table.
+- A missing, non-literal or invalid `variables_type` fails during planning.
+- `cel_check` runs in Flink. A `CHECK` constraint that rejects the API call itself needs `CHECK` support in SQRL (DataSQRL/sqrl#2676) and a server that can run the function.
+
+### Grammar-only check: `cel_check(policy)`
+
+With one argument, `cel_check` checks only that the policy is valid CEL. Use it only where the columns are not known when a policy is submitted.
+
+| Policy | `cel_check(policy)` | `cel_check(policy, 'ROW<temp INT, status STRING>')` |
+|---|---|---|
+| `temp > 75` | NULL | NULL |
+| `hello world` | `... extraneous input 'world' ...` | the same error |
+| `tmp > 75` | NULL | `... undeclared reference to 'tmp' ...` |
+| `temp + 1` | NULL | `... expected type 'bool' but found ...` |
+
+**Warning:** the grammar-only form accepts a policy with an unknown column, a type mismatch or a result that is not a boolean. Such a policy goes into force and then fails on every row in `cel_evaluate`. Use the strict form whenever the columns are known.
+
+## Planning warning
+
+When the input has columns that no policy can read, the planner logs one warning for them, for example when SQRL compiles the script:
+
+```text
+cel_evaluate: policies cannot read these columns, because CEL has no type for them: opens_at (TIME(0)). Convert them in SQL before cel_evaluate to make them readable.
+```
+
+The job still starts. Only a policy that reads such a column fails, at runtime, with the error in the `error` column.
+
+## Runtime
+
+- Each policy text compiles once per parallel instance. The compiled program, or the compile error, is cached for the 1000 most recently used policies.
+- The input has row semantics, so the function does not shuffle rows by key. It keeps no state and registers no timers.
+- CEL and its dependencies (Guava, Protobuf, ANTLR, RE2/J, ThreeTen-Extra) are shaded and relocated into this module's JAR, so they cannot conflict with other versions on the classpath.

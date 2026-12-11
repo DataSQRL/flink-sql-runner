@@ -86,6 +86,27 @@ class CliRunnerIT extends AbstractITSupport {
   }
 
   @Test
+  void givenCelSqlScript_whenExecuting_thenPoliciesAreEvaluatedInTheImage() throws Exception {
+    flinkRun("--sqlfile", "/it/sqlfile/cel.sql");
+
+    // Each printed row: device, grammar_error, matched, error, policy_error. A CEL error spans
+    // several lines, and grep returns the first line of each row.
+    untilAssert(
+        () -> {
+          var printedRows =
+              flinkContainer
+                  .execInContainer("bash", "-c", "grep -Rh 'CEL_RESULT' /opt/flink/log || true")
+                  .getStdout();
+
+          assertThat(printedRows)
+              .contains("+I[d1, null, true, null, null]")
+              .contains("+I[d2, null, false, null, null]")
+              .contains("+I[d3, null, null, ERROR: <input>:1:1: undeclared reference to 'tmp'")
+              .contains("+I[d4, ERROR: <input>:1:7: mismatched input '<EOF>'");
+        });
+  }
+
+  @Test
   void givenKafkaPlanScript_whenExecuting_thenSuccess() throws Exception {
     String jobId = flinkRun("--planfile", "/it/planfile/kafka_plan.json");
     assertJobIsRunning(jobId);

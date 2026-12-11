@@ -1,0 +1,178 @@
+/*
+ * Copyright © 2026 DataSQRL (contact@datasqrl.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.datasqrl.flinkrunner.stdlib.cel;
+
+import static org.apache.flink.table.types.inference.StaticArgumentTrait.PASS_COLUMNS_THROUGH;
+import static org.apache.flink.table.types.inference.StaticArgumentTrait.ROW_SEMANTIC_TABLE;
+
+import com.google.auto.service.AutoService;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.util.EnumSet;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.catalog.DataTypeFactory;
+import org.apache.flink.table.functions.FunctionContext;
+import org.apache.flink.table.functions.ProcessTableFunction;
+import org.apache.flink.table.functions.SpecializedFunction;
+import org.apache.flink.table.functions.UserDefinedFunction;
+import org.apache.flink.table.types.inference.StaticArgument;
+import org.apache.flink.table.types.inference.TypeInference;
+import org.apache.flink.types.ColumnList;
+import org.apache.flink.types.Row;
+
+/**
+ * Evaluates the CEL policy of each row against the same row and appends the result.
+ *
+ * <pre>{@code
+ * SELECT * FROM cel_evaluate(
+ *   input   => TABLE readings_with_policy,
+ *   policy  => DESCRIPTOR(policy),
+ *   on_time => DESCRIPTOR(event_time))
+ * }</pre>
+ *
+ * <p>The policy column holds a CEL expression that returns a boolean, for example {@code temp > 80
+ * && status == "ACTIVE"}. Every other input column is a CEL variable of the same name, typed from
+ * its Flink type during planning (see {@link CelTypeMapping}). The output is the input columns,
+ * followed by {@code matched BOOLEAN} and {@code error STRING}:
+ *
+ * <ul>
+ *   <li>The policy returns a boolean: {@code matched} is that boolean, {@code error} is NULL.
+ *   <li>The policy fails to compile or to evaluate: {@code matched} is NULL, {@code error} holds
+ *       the reason. The job continues.
+ *   <li>The policy is NULL: both columns are NULL.
+ * </ul>
+ *
+ * <p>The input is a table with row semantics, so rows are not shuffled by key. The function is
+ * stateless and time-transparent: it emits exactly one row per input row, never registers timers
+ * and never reads the clock, so event time passes through the framework's {@code on_time} / {@code
+ * rowtime} mechanism unchanged.
+ */
+@Slf4j
+@AutoService(ProcessTableFunction.class)
+public class cel_evaluate extends ProcessTableFunction<Row> implements SpecializedFunction {
+
+  private static final long serialVersionUID = 1L;
+
+  /** The unsupported-column lists that this JVM already logged a warning for. */
+  private static final Set<String> LOGGED_UNSUPPORTED_COLUMN_WARNINGS =
+      ConcurrentHashMap.newKeySet();
+
+  /**
+   * The validated call; null until the planner specializes the function for a concrete call.
+   *
+   * <p>The field is transient so that the unspecialized function counts as stateless, which a
+   * compiled plan requires to serialize it by class name. That is lossless, because the planner
+   * specializes the function again when it restores the plan. The specialized instance still
+   * carries the plan to the task managers, see {@link #writeObject(ObjectOutputStream)}.
+   */
+  private transient CelEvaluatePlan plan;
+
+  private transient PolicyEvaluator policyEvaluator;
+
+  public cel_evaluate() {
+    this(null);
+  }
+
+  cel_evaluate(CelEvaluatePlan plan) {
+    this.plan = plan;
+  }
+
+  @Override
+  public TypeInference getTypeInference(DataTypeFactory typeFactory) {
+    return TypeInference.newBuilder()
+        .staticArguments(
+            StaticArgument.table(
+                "input", Row.class, false, EnumSet.of(ROW_SEMANTIC_TABLE, PASS_COLUMNS_THROUGH)),
+            StaticArgument.scalar("policy", DataTypes.DESCRIPTOR(), false))
+        .outputTypeStrategy(
+            callContext -> {
+              var callPlan = CelEvaluatePlan.fromCallContext(callContext);
+              warnOnceAboutUnsupportedColumns(callPlan);
+              return Optional.of(callPlan.outputDataType());
+            })
+        .build();
+  }
+
+  @Override
+  public UserDefinedFunction specialize(SpecializedContext context) {
+    return new cel_evaluate(CelEvaluatePlan.fromCallContext(context.getCallContext()));
+  }
+
+  /**
+   * Tells the user during planning which columns no policy can read, before a policy fails on them
+   * at runtime.
+   *
+   * <p>Type inference is the only planning step that also runs when SQRL compiles a plan, but it
+   * runs several times for one call. So each warning is logged once per JVM.
+   */
+  private static void warnOnceAboutUnsupportedColumns(CelEvaluatePlan callPlan) {
+    var unsupportedColumnTypes = callPlan.getUnsupportedColumnTypes();
+    if (unsupportedColumnTypes.isEmpty()) {
+      return;
+    }
+
+    var unsupportedColumns =
+        unsupportedColumnTypes.entrySet().stream()
+            .map(column -> "%s (%s)".formatted(column.getKey(), column.getValue()))
+            .collect(Collectors.joining(", "));
+    if (LOGGED_UNSUPPORTED_COLUMN_WARNINGS.add(unsupportedColumns)) {
+      log.warn(
+          "cel_evaluate: policies cannot read these columns, because CEL has no type for them: {}."
+              + " Convert them in SQL before cel_evaluate to make them readable.",
+          unsupportedColumns);
+    }
+  }
+
+  @Override
+  public void open(FunctionContext context) {
+    open();
+  }
+
+  void open() {
+    if (plan == null) {
+      throw new IllegalStateException("cel_evaluate has not been specialized by the planner.");
+    }
+    policyEvaluator =
+        new PolicyEvaluator(plan.getPolicyVariables(), plan.getUnsupportedColumnTypes());
+  }
+
+  /** Evaluates one row. The descriptor argument was already captured in the plan. */
+  public void eval(Row input, ColumnList policy) {
+    collect(evaluate(input));
+  }
+
+  Row evaluate(Row input) {
+    var policyText = (String) input.getField(plan.getPolicyColumnIndex());
+    var policyResult = policyEvaluator.evaluate(policyText, input);
+    return Row.of(policyResult.matched(), policyResult.error());
+  }
+
+  private void writeObject(ObjectOutputStream out) throws IOException {
+    out.defaultWriteObject();
+    out.writeObject(plan);
+  }
+
+  private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+    in.defaultReadObject();
+    plan = (CelEvaluatePlan) in.readObject();
+  }
+}

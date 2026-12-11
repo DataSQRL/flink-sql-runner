@@ -219,6 +219,12 @@
 
     <dependency>
       <groupId>com.datasqrl.flinkrunner</groupId>
+      <artifactId>stdlib-cel</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>com.datasqrl.flinkrunner</groupId>
       <artifactId>stdlib-iceberg</artifactId>
       <version>${project.version}</version>
     </dependency>
