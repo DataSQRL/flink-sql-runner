@@ -24,6 +24,7 @@ import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.DataTypeFactory;
 import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.types.inference.CallContext;
+import org.apache.flink.table.types.inference.InputTypeStrategies;
 import org.apache.flink.table.types.inference.TypeInference;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
@@ -32,22 +33,30 @@ import org.apache.flink.table.types.logical.utils.LogicalTypeParser;
 
 /**
  * Checks a CEL policy without evaluating it: returns why the policy is invalid, or NULL when it is
- * valid.
+ * valid. It has two forms.
  *
  * <pre>{@code
- * cel_check(policy, 'ROW<device STRING, temp INT, status STRING>')
+ * cel_check(policy, 'ROW<device STRING, temp INT, status STRING>')   -- strict
+ * cel_check(policy)                                                  -- grammar only
  * }</pre>
  *
  * <p>Use it where a policy is submitted, so that a bad policy is rejected before it is in force,
- * not when {@link cel_evaluate} first evaluates it. The second argument describes the columns that
- * the policy will read in {@code cel_evaluate}: each field of the ROW type is a policy variable of
- * the same name and type. So the check finds the same compile errors as {@code cel_evaluate}: a
- * syntax error, an unknown column, a type mismatch, a non-boolean result and a column without a CEL
- * type.
+ * not when {@link cel_evaluate} first evaluates it.
  *
- * <p>The second argument must be a string literal with a Flink ROW type. A missing or invalid type
- * fails during planning. A NULL policy returns NULL, so a NULL policy passes a {@code CHECK}
- * constraint, as in SQL.
+ * <p><b>Strict form.</b> The second argument describes the columns that the policy will read in
+ * {@code cel_evaluate}: each field of the ROW type is a policy variable of the same name and type.
+ * So the check finds the same compile errors as {@code cel_evaluate}: a syntax error, an unknown
+ * column, a type mismatch, a non-boolean result and a column without a CEL type. The second
+ * argument must be a string literal with a Flink ROW type. A missing or invalid type fails during
+ * planning.
+ *
+ * <p><b>Grammar-only form.</b> Checks only that the policy is valid CEL. It does not know the
+ * columns, so it accepts a policy with an unknown column, a type mismatch or a non-boolean result,
+ * and that policy then fails on every row in {@code cel_evaluate}. Use it only where the columns
+ * are not known when the policy is submitted.
+ *
+ * <p>A NULL policy returns NULL in both forms, so a NULL policy passes a {@code CHECK} constraint,
+ * as in SQL.
  */
 @AutoService(ScalarFunction.class)
 public class cel_check extends ScalarFunction {
@@ -60,6 +69,12 @@ public class cel_check extends ScalarFunction {
   /** One evaluator for each variables type. A call site uses one literal, so this stays small. */
   private transient Map<String, PolicyEvaluator> policyEvaluatorsByVariablesType;
 
+  /** Checks only the grammar of a policy. See the class documentation for what it misses. */
+  public String eval(String policy) {
+    return policy == null ? null : PolicyEvaluator.grammarError(policy);
+  }
+
+  /** Checks the grammar, the names, the types and the result type of a policy. */
   public String eval(String policy, String variablesType) {
     if (policy == null) {
       return null;
@@ -83,10 +98,17 @@ public class cel_check extends ScalarFunction {
   @Override
   public TypeInference getTypeInference(DataTypeFactory typeFactory) {
     return TypeInference.newBuilder()
-        .typedArguments(DataTypes.STRING(), DataTypes.STRING())
+        .inputTypeStrategy(
+            InputTypeStrategies.or(
+                InputTypeStrategies.sequence(InputTypeStrategies.explicit(DataTypes.STRING())),
+                InputTypeStrategies.sequence(
+                    InputTypeStrategies.explicit(DataTypes.STRING()),
+                    InputTypeStrategies.explicit(DataTypes.STRING()))))
         .outputTypeStrategy(
             callContext -> {
-              checkVariablesType(callContext);
+              if (callContext.getArgumentDataTypes().size() > ARG_VARIABLES_TYPE) {
+                checkVariablesType(callContext);
+              }
               return Optional.of(DataTypes.STRING());
             })
         .build();

@@ -260,7 +260,8 @@ class CelEvaluateIT {
         collect(
             """
             SELECT policy,
-                   cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error
+                   cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error,
+                   cel_check(policy) AS grammar_error
             FROM policy_submissions""");
 
     var errorsByPolicy =
@@ -274,6 +275,16 @@ class CelEvaluateIT {
     assertThat(errorsByPolicy.get("temp >")).contains("mismatched input '<EOF>'");
     assertThat(errorsByPolicy.get("temp > \"high\""))
         .contains("found no matching overload for '_>_'");
+
+    // The grammar-only form refuses only the broken grammar.
+    var grammarErrorsByPolicy =
+        checkedPolicies.stream()
+            .collect(
+                Collectors.toMap(
+                    row -> (String) row.getField(0), row -> String.valueOf(row.getField(2))));
+    assertThat(grammarErrorsByPolicy.get("tmp > 75")).isEqualTo("null");
+    assertThat(grammarErrorsByPolicy.get("temp > \"high\"")).isEqualTo("null");
+    assertThat(grammarErrorsByPolicy.get("temp >")).contains("mismatched input '<EOF>'");
   }
 
   @Test

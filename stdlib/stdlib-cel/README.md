@@ -106,6 +106,19 @@ _ReadingPolicyCur := DISTINCT _PolicyAccepted ON rule_set ORDER BY updated_at DE
 - A missing, non-literal or invalid `variables_type` fails during planning.
 - `cel_check` runs in Flink. A `CHECK` constraint that rejects the API call itself needs `CHECK` support in SQRL (DataSQRL/sqrl#2676) and a server that can run the function.
 
+### Grammar-only check: `cel_check(policy)`
+
+With one argument, `cel_check` checks only that the policy is valid CEL. Use it only where the columns are not known when a policy is submitted.
+
+| Policy | `cel_check(policy)` | `cel_check(policy, 'ROW<temp INT, status STRING>')` |
+|---|---|---|
+| `temp > 75` | NULL | NULL |
+| `hello world` | `... extraneous input 'world' ...` | the same error |
+| `tmp > 75` | NULL | `... undeclared reference to 'tmp' ...` |
+| `temp + 1` | NULL | `... expected type 'bool' but found ...` |
+
+**Warning:** the grammar-only form accepts a policy with an unknown column, a type mismatch or a result that is not a boolean. Such a policy goes into force and then fails on every row in `cel_evaluate`. Use the strict form whenever the columns are known.
+
 ## Planning warning
 
 When the input has columns that no policy can read, the planner logs one warning for them, for example when SQRL compiles the script:

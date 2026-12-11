@@ -71,6 +71,43 @@ class CelCheckTest {
                 + " SQL before cel_evaluate, for example to a STRING.");
   }
 
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          valid comparison     | temp > 75
+          unknown column       | tmp > 75
+          not a boolean        | temp + 1
+          macro                | [1, 2].exists(x, x > 1)
+          """)
+  void givenValidGrammar_whenCheckedWithoutVariables_thenResultIsNull(String name, String policy) {
+    assertThat(function.eval(policy))
+        .as("the grammar-only form does not know the columns or the result type")
+        .isNull();
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          two words            | hello world      | extraneous input 'world'
+          open comparison      | temp >           | mismatched input '<EOF>'
+          semicolon            | temp > 80 ;      | token recognition error at: ';'
+          SQL                  | SELECT * FROM t  | extraneous input 't'
+          """)
+  void givenBrokenGrammar_whenCheckedWithoutVariables_thenResultIsTheParseError(
+      String name, String policy, String expectedError) {
+    assertThat(function.eval(policy)).contains(expectedError);
+  }
+
+  @Test
+  void givenEmptyPolicy_whenCheckedWithoutVariables_thenResultIsTheParseError() {
+    assertThat(function.eval("")).contains("mismatched input '<EOF>'");
+    assertThat(function.eval((String) null)).isNull();
+  }
+
   @Test
   void givenNullPolicy_whenChecked_thenResultIsNull() {
     assertThat(function.eval(null, READING_VARIABLES)).isNull();
@@ -96,6 +133,16 @@ class CelCheckTest {
     var schema =
         tEnv.sqlQuery("SELECT cel_check(policy, '" + READING_VARIABLES + "') AS error FROM p")
             .getResolvedSchema();
+
+    assertThat(schema.getColumn("error").orElseThrow().getDataType().toString())
+        .isEqualTo("STRING");
+  }
+
+  @Test
+  void givenOneArgument_whenPlanned_thenResultIsANullableStringWithoutTypeCheck() {
+    var tEnv = plannerWithPolicies();
+
+    var schema = tEnv.sqlQuery("SELECT cel_check(policy) AS error FROM p").getResolvedSchema();
 
     assertThat(schema.getColumn("error").orElseThrow().getDataType().toString())
         .isEqualTo("STRING");

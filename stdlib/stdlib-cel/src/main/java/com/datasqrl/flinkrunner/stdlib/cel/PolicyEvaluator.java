@@ -20,6 +20,7 @@ import dev.cel.common.CelOptions;
 import dev.cel.common.CelValidationException;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
+import dev.cel.compiler.CelCompilerBuilder;
 import dev.cel.compiler.CelCompilerFactory;
 import dev.cel.parser.CelStandardMacro;
 import dev.cel.runtime.CelEvaluationException;
@@ -93,11 +94,7 @@ final class PolicyEvaluator {
     this.policyVariables = policyVariables;
     this.unsupportedColumnTypes = unsupportedColumnTypes;
 
-    var compilerBuilder =
-        CelCompilerFactory.standardCelCompilerBuilder()
-            .setOptions(CEL_OPTIONS)
-            .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
-            .setResultType(SimpleType.BOOL);
+    var compilerBuilder = policyCompilerBuilder();
     for (var policyVariable : policyVariables) {
       compilerBuilder.addVar(
           policyVariable.name(), CelTypeMapping.celType(policyVariable.columnType()).orElseThrow());
@@ -111,6 +108,30 @@ final class PolicyEvaluator {
             return size() > COMPILED_POLICY_CACHE_SIZE;
           }
         };
+  }
+
+  /** The compiler settings that every policy uses: options, macros and a boolean result. */
+  private static CelCompilerBuilder policyCompilerBuilder() {
+    return CelCompilerFactory.standardCelCompilerBuilder()
+        .setOptions(CEL_OPTIONS)
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .setResultType(SimpleType.BOOL);
+  }
+
+  /** Only its parser is used, so it declares no variables. */
+  private static final CelCompiler GRAMMAR_PARSER = policyCompilerBuilder().build();
+
+  /**
+   * Checks only the grammar of a policy: returns the parse error, or null when the policy is valid
+   * CEL. It does not check names, types or the result type.
+   */
+  static String grammarError(String policy) {
+    try {
+      GRAMMAR_PARSER.parse(policy).getAst();
+      return null;
+    } catch (CelValidationException parseError) {
+      return parseError.getMessage();
+    }
   }
 
   /** Evaluates a policy against the policy variables of an input row. */
