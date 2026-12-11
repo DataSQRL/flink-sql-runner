@@ -62,6 +62,9 @@ public class CelEvaluatePlan implements Serializable {
   /** Offset of the framework's {@code on_time} argument from the end of the argument list. */
   private static final int SYSTEM_ARG_ON_TIME_OFFSET = 2;
 
+  /** Passed as the policy column index when every column is a policy variable. */
+  static final int NO_POLICY_COLUMN = -1;
+
   static final String MATCHED_COLUMN = "matched";
   static final String ERROR_COLUMN = "error";
 
@@ -115,8 +118,10 @@ public class CelEvaluatePlan implements Serializable {
   /**
    * Every input column except the policy column is a policy variable, if CEL has a type for it. A
    * policy that reads another column fails to compile with "undeclared reference".
+   *
+   * @param policyColumnIndex the column to leave out, or {@link #NO_POLICY_COLUMN}
    */
-  private static List<PolicyVariable> policyVariables(RowType inputType, int policyColumnIndex) {
+  static List<PolicyVariable> policyVariables(RowType inputType, int policyColumnIndex) {
     var policyVariables = new ArrayList<PolicyVariable>();
     for (var columnIndex = 0; columnIndex < inputType.getFieldCount(); columnIndex++) {
       var columnType = inputType.getTypeAt(columnIndex);
@@ -129,7 +134,8 @@ public class CelEvaluatePlan implements Serializable {
     return List.copyOf(policyVariables);
   }
 
-  private static Map<String, String> unsupportedColumnTypes(RowType inputType) {
+  /** The columns without a CEL type, mapped to their Flink type, in input order. */
+  static Map<String, String> unsupportedColumnTypes(RowType inputType) {
     var unsupportedColumnTypes = new LinkedHashMap<String, String>();
     for (var column : inputType.getFields()) {
       if (CelTypeMapping.celType(column.getType()).isEmpty()) {

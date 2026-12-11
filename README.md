@@ -433,7 +433,7 @@ Implementation of Flink SQL and SQRL functions that can be added as user-defined
 * [Iceberg](stdlib-docs/library-functions.yml): Helper functions for advanced Iceberg functionality.
 * [OpenAI](stdlib-docs/library-functions.yml): Function for calling completions, structured data extraction, and vector embeddings.
 * [TypeSafe](stdlib-docs/library-functions.yml): Process table function that classifies each row with TypeSafe AI's Jev model and appends typed answers. See the [module README](stdlib/stdlib-typesafe/README.md) for question shapes, output columns, and configuration.
-* [CEL](stdlib-docs/library-functions.yml): Process table function that evaluates the CEL policy of each row against the same row and appends the typed result. See the [module README](stdlib/stdlib-cel/README.md) for the type mapping and the NULL rules.
+* [CEL](stdlib-docs/library-functions.yml): Process table function that evaluates the CEL policy of each row against the same row and appends the typed result, and a function that checks a policy before it is in force. See the [module README](stdlib/stdlib-cel/README.md) for the type mapping and the NULL rules.
 
 ## Usage
 

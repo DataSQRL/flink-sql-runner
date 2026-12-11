@@ -76,6 +76,36 @@ The call fails during planning when:
 - The input is not insert-only.
 - The input has an event-time attribute and `on_time` does not name it.
 
+## Check a policy before it is in force: `cel_check`
+
+`cel_evaluate` finds a bad policy only when a row uses it. `cel_check(policy, variables_type)` finds it when the policy is submitted. It is a scalar function: it compiles the policy and returns the compile error, or NULL when the policy is valid. It does not evaluate the policy.
+
+The second argument is a string literal with a Flink `ROW` type. Each field is a policy variable, with the same type mapping as above. Use the columns that `cel_evaluate` gets, without the policy column:
+
+```sql
+_PolicyChecked := SELECT *,
+    cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error
+  FROM PolicySubmission;
+
+_PolicyAccepted := SELECT * FROM _PolicyChecked WHERE policy_error IS NULL;
+
+_ReadingPolicyCur := DISTINCT _PolicyAccepted ON rule_set ORDER BY updated_at DESC;
+```
+
+| Policy | `cel_check` returns |
+|---|---|
+| `temp > 75 && status == "ACTIVE"` | NULL |
+| `tmp > 75` | `... undeclared reference to 'tmp' ...` |
+| `temp >` | `... mismatched input '<EOF>' ...` |
+| `temp > "high"` | `... found no matching overload for '_>_' ...` |
+| NULL | NULL, so a NULL policy passes, as in a SQL `CHECK` constraint |
+
+- Keep `variables_type` equal to the columns of the `cel_evaluate` input, without the policy column. If a column is missing from `variables_type`, `cel_check` rejects a policy that `cel_evaluate` accepts.
+- A rejected policy never reaches the versioned table, so the policy in force stays the last valid one.
+- Return `policy_error` to the submitter, for example in the API result or an audit table.
+- A missing, non-literal or invalid `variables_type` fails during planning.
+- `cel_check` runs in Flink. A `CHECK` constraint that rejects the API call itself needs `CHECK` support in SQRL (DataSQRL/sqrl#2676) and a server that can run the function.
+
 ## Planning warning
 
 When the input has columns that no policy can read, the planner logs one warning for them, for example when SQRL compiles the script:

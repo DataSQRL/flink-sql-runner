@@ -76,6 +76,7 @@ class CelEvaluateIT {
     env.setParallelism(1);
     tEnv = StreamTableEnvironment.create(env);
     tEnv.createTemporarySystemFunction("cel_evaluate", cel_evaluate.class);
+    tEnv.createTemporarySystemFunction("cel_check", cel_check.class);
   }
 
   private static Instant at(String time) {
@@ -241,6 +242,38 @@ class CelEvaluateIT {
     var withoutPolicy = resultsByDevice.get("d7");
     assertThat(withoutPolicy.getField(1)).isNull();
     assertThat(withoutPolicy.getField(2)).isNull();
+  }
+
+  @Test
+  void givenSubmittedPolicies_whenChecked_thenOnlyValidPoliciesAreAccepted() throws Exception {
+    createStreamView(
+        "policy_submissions",
+        POLICY_TYPE,
+        2,
+        List.of(
+            Row.of("sensors", "temp > 75 && status == \"ACTIVE\"", at("10:00")),
+            Row.of("sensors", "tmp > 75", at("10:01")),
+            Row.of("sensors", "temp >", at("10:02")),
+            Row.of("sensors", "temp > \"high\"", at("10:03"))));
+
+    var checkedPolicies =
+        collect(
+            """
+            SELECT policy,
+                   cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error
+            FROM policy_submissions""");
+
+    var errorsByPolicy =
+        checkedPolicies.stream()
+            .collect(
+                Collectors.toMap(
+                    row -> (String) row.getField(0), row -> String.valueOf(row.getField(1))));
+    assertThat(errorsByPolicy).hasSize(4);
+    assertThat(errorsByPolicy.get("temp > 75 && status == \"ACTIVE\"")).isEqualTo("null");
+    assertThat(errorsByPolicy.get("tmp > 75")).contains("undeclared reference to 'tmp'");
+    assertThat(errorsByPolicy.get("temp >")).contains("mismatched input '<EOF>'");
+    assertThat(errorsByPolicy.get("temp > \"high\""))
+        .contains("found no matching overload for '_>_'");
   }
 
   @Test
