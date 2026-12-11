@@ -1,0 +1,202 @@
+/*
+ * Copyright © 2026 DataSQRL (contact@datasqrl.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.datasqrl.flinkrunner.stdlib.cel;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
+import org.apache.flink.util.ExceptionUtils;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+/** Type inference and planning-time validation of {@link cel_evaluate} in the real planner. */
+class CelEvaluatePlanningTest {
+
+  private TableEnvironment tEnv;
+
+  @BeforeEach
+  void setUp() {
+    tEnv = TableEnvironment.create(EnvironmentSettings.inStreamingMode());
+    tEnv.executeSql(
+        "CREATE TEMPORARY FUNCTION cel_evaluate AS '" + cel_evaluate.class.getName() + "'");
+    tEnv.executeSql(
+        """
+        CREATE TABLE readings (
+          device STRING NOT NULL,
+          temp INT,
+          status STRING,
+          founded DATE,
+          opens_at TIME,
+          code INT,
+          event_time TIMESTAMP_LTZ(3),
+          WATERMARK FOR event_time AS event_time - INTERVAL '1' SECOND
+        ) WITH ('connector' = 'datagen')""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_policy AS
+        SELECT device, temp, status, founded, opens_at, code, event_time,
+               'temp > 80' AS policy
+        FROM readings""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_without_time_columns AS
+        SELECT device, temp, opens_at FROM readings""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_without_time AS
+        SELECT device, temp, CAST(event_time AS TIMESTAMP_LTZ(3)) AS ts, 'temp > 80' AS policy
+        FROM readings""");
+  }
+
+  private ResolvedSchema schema(String arguments) {
+    return tEnv.sqlQuery("SELECT * FROM cel_evaluate(" + arguments + ")").getResolvedSchema();
+  }
+
+  @Test
+  void givenInputWithEventTime_whenPlanned_thenOutputIsInputColumnsMatchedErrorAndRowtime() {
+    var schema =
+        schema(
+            """
+            input => TABLE readings_with_policy,
+            policy => DESCRIPTOR(policy),
+            on_time => DESCRIPTOR(event_time)""");
+
+    assertThat(schema.getColumnNames())
+        .containsExactly(
+            "device",
+            "temp",
+            "status",
+            "founded",
+            "opens_at",
+            "code",
+            "event_time",
+            "policy",
+            "matched",
+            "error",
+            "rowtime");
+    assertThat(schema.getColumn("matched").orElseThrow().getDataType().toString())
+        .isEqualTo("BOOLEAN");
+    assertThat(schema.getColumn("error").orElseThrow().getDataType().toString())
+        .isEqualTo("STRING");
+    var rowtime = schema.getColumn("rowtime").orElseThrow();
+    assertThat(LogicalTypeChecks.isRowtimeAttribute(rowtime.getDataType().getLogicalType()))
+        .isTrue();
+  }
+
+  @Test
+  void givenInputWithoutEventTime_whenPlanned_thenNoOnTimeIsNeeded() {
+    var schema = schema("input => TABLE readings_without_time, policy => DESCRIPTOR(policy)");
+
+    assertThat(schema.getColumnNames()).endsWith("matched", "error").doesNotContain("rowtime");
+  }
+
+  @Test
+  void givenColumnWithoutCelType_whenPlanCompiledTwice_thenOneWarningNamesTheColumnAndItsType() {
+    // The column name is used only here, because each warning is logged once per JVM.
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_closing_time AS
+        SELECT device, temp, CAST(opens_at AS TIME(0)) AS closes_at, 'temp > 80' AS policy
+        FROM readings_without_time_columns""");
+    tEnv.executeSql(
+        "CREATE TABLE evaluated (matched BOOLEAN, error STRING) WITH ('connector' = 'blackhole')");
+    var insert =
+        "INSERT INTO evaluated SELECT matched, error FROM cel_evaluate("
+            + "input => TABLE readings_with_closing_time, policy => DESCRIPTOR(policy))";
+
+    try (var logs = LogCapture.of(cel_evaluate.class)) {
+      tEnv.compilePlanSql(insert);
+      tEnv.compilePlanSql(insert);
+
+      assertThat(logs.messages())
+          .containsExactly(
+              "cel_evaluate: policies cannot read these columns, because CEL has no type for them:"
+                  + " closes_at (TIME(0)). Convert them in SQL before cel_evaluate to make them"
+                  + " readable.");
+    }
+  }
+
+  @Test
+  void givenOnlyColumnsWithCelType_whenPlanned_thenNoWarningIsLogged() {
+    try (var logs = LogCapture.of(cel_evaluate.class)) {
+      tEnv.explainSql(
+          "SELECT * FROM cel_evaluate(input => TABLE readings_without_time, "
+              + "policy => DESCRIPTOR(policy))");
+
+      assertThat(logs.messages()).isEmpty();
+    }
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          missing column    | policy => DESCRIPTOR(nope)         | `policy => DESCRIPTOR(nope)`: column 'nope' does not exist in the input table
+          two columns       | policy => DESCRIPTOR(policy, status) | `policy => DESCRIPTOR(policy, status)`: exactly one policy column is required, but 2 were given
+          not a string      | policy => DESCRIPTOR(code)         | `policy => DESCRIPTOR(code)`: column 'code' must hold the CEL policy as a STRING, but its type is INT
+          on_time omitted   | policy => DESCRIPTOR(policy)       | the input has the event-time attribute 'event_time', so `on_time => DESCRIPTOR(event_time)` must be supplied
+          """)
+  void givenInvalidCall_whenPlanned_thenValidationFails(
+      String name, String arguments, String expectedMessage) {
+    var onTime = name.equals("on_time omitted") ? "" : ", on_time => DESCRIPTOR(event_time)";
+    var call = "input => TABLE readings_with_policy, " + arguments + onTime;
+
+    assertThatThrownBy(() -> schema(call))
+        .isInstanceOf(ValidationException.class)
+        .satisfies(error -> assertThat(stackTrace(error)).contains(expectedMessage));
+  }
+
+  @Test
+  void givenInputWithAnAppendedColumnName_whenPlanned_thenValidationFails() {
+    tEnv.executeSql(
+        "CREATE TEMPORARY VIEW clashing AS "
+            + "SELECT device, 'temp > 80' AS policy, TRUE AS matched FROM readings_without_time");
+
+    assertThatThrownBy(() -> schema("input => TABLE clashing, policy => DESCRIPTOR(policy)"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains("the input already contains the column(s) [matched]"));
+  }
+
+  @Test
+  void givenUpdatingInput_whenPlanned_thenValidationFails() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW updating AS
+        SELECT device, LAST_VALUE(policy) AS policy, MAX(temp) AS temp
+        FROM readings_without_time GROUP BY device""");
+
+    assertThatThrownBy(
+            () ->
+                tEnv.explainSql(
+                    "SELECT * FROM cel_evaluate(input => TABLE updating, "
+                        + "policy => DESCRIPTOR(policy))"))
+        .satisfies(error -> assertThat(stackTrace(error)).containsIgnoringCase("update"));
+  }
+
+  private static String stackTrace(Throwable error) {
+    return ExceptionUtils.stringifyException(error);
+  }
+}

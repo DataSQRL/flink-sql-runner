@@ -1,0 +1,288 @@
+/*
+ * Copyright © 2026 DataSQRL (contact@datasqrl.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.datasqrl.flinkrunner.stdlib.cel;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.PlanReference;
+import org.apache.flink.table.api.Schema;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.test.junit5.MiniClusterExtension;
+import org.apache.flink.types.Row;
+import org.apache.flink.util.CloseableIterator;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+/**
+ * Runs the pattern "versioned policy, temporal join, CEL evaluation" end-to-end on a MiniCluster:
+ * each reading gets the policy of its rule set that is in force at its event time, and {@link
+ * cel_evaluate} evaluates that policy against the reading.
+ */
+@ExtendWith(MiniClusterExtension.class)
+class CelEvaluateIT {
+
+  private static final TypeInformation<Row> POLICY_TYPE =
+      Types.ROW_NAMED(
+          new String[] {"rule_set", "policy", "updated_at"},
+          Types.STRING,
+          Types.STRING,
+          Types.INSTANT);
+
+  private static final TypeInformation<Row> READING_TYPE =
+      Types.ROW_NAMED(
+          new String[] {
+            "device", "rule_set", "temp", "status", "installed_on", "opens_at", "read_at"
+          },
+          Types.STRING,
+          Types.STRING,
+          Types.INT,
+          Types.STRING,
+          Types.LOCAL_DATE,
+          Types.LOCAL_TIME,
+          Types.INSTANT);
+
+  private StreamExecutionEnvironment env;
+  private StreamTableEnvironment tEnv;
+
+  @BeforeEach
+  void setUp() {
+    env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    tEnv = StreamTableEnvironment.create(env);
+    tEnv.createTemporarySystemFunction("cel_evaluate", cel_evaluate.class);
+  }
+
+  private static Instant at(String time) {
+    return Instant.parse("2026-01-01T" + time + ":00Z");
+  }
+
+  /** Registers an append stream whose event time is the given Instant field. */
+  private void createStreamView(
+      String viewName, TypeInformation<Row> rowType, int timeFieldIndex, List<Row> rows) {
+    var stream =
+        env.fromData(rowType, rows.toArray(Row[]::new))
+            .assignTimestampsAndWatermarks(
+                WatermarkStrategy.<Row>forMonotonousTimestamps()
+                    .withTimestampAssigner(
+                        (row, previousTimestamp) ->
+                            ((Instant) row.getField(timeFieldIndex)).toEpochMilli()));
+    tEnv.createTemporaryView(
+        viewName,
+        stream,
+        Schema.newBuilder()
+            .columnByMetadata("event_time", DataTypes.TIMESTAMP_LTZ(3), "rowtime")
+            .watermark("event_time", "SOURCE_WATERMARK()")
+            .build());
+  }
+
+  private List<Row> collect(String query) throws Exception {
+    var rows = new ArrayList<Row>();
+    try (CloseableIterator<Row> iterator = tEnv.executeSql(query).collect()) {
+      iterator.forEachRemaining(rows::add);
+    }
+    return rows;
+  }
+
+  @Test
+  void givenVersionedPolicies_whenEvaluatedAtEventTime_thenEachReadingUsesThePolicyInForce()
+      throws Exception {
+    createStreamView(
+        "policy_events",
+        POLICY_TYPE,
+        2,
+        List.of(
+            Row.of("sensors", "temp > 80 && status == \"ACTIVE\"", at("10:00")),
+            Row.of("sensors", "temp > 75 && status == \"ACTIVE\"", at("12:00")),
+            Row.of("unguarded", "temp > 80", at("10:00")),
+            Row.of("broken", "temp >", at("10:00")),
+            Row.of("dates", "installed_on < timestamp(\"2025-06-01T00:00:00Z\")", at("10:00")),
+            Row.of("times", "opens_at == null", at("10:00"))));
+    createStreamView(
+        "readings",
+        READING_TYPE,
+        6,
+        List.of(
+            Row.of(
+                "d1",
+                "sensors",
+                78,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("11:00")),
+            Row.of(
+                "d2",
+                "sensors",
+                78,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("13:00")),
+            Row.of(
+                "d3",
+                "sensors",
+                90,
+                "OFF",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("13:30")),
+            Row.of(
+                "d4",
+                "unguarded",
+                null,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("14:00")),
+            Row.of(
+                "d5",
+                "broken",
+                90,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("14:30")),
+            Row.of(
+                "d6",
+                "dates",
+                90,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("15:00")),
+            Row.of(
+                "d7",
+                "unknown",
+                90,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("15:30")),
+            Row.of(
+                "d8",
+                "times",
+                90,
+                "ACTIVE",
+                LocalDate.parse("2025-05-01"),
+                LocalTime.parse("08:30"),
+                at("16:00"))));
+
+    // The latest policy per rule set, as a versioned table (event-time deduplication).
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW policy_versions AS
+        SELECT rule_set, policy, event_time FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY rule_set ORDER BY event_time DESC) AS row_num
+          FROM policy_events)
+        WHERE row_num = 1""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_policy AS
+        SELECT r.device, r.temp, r.status, r.installed_on, r.opens_at, r.event_time, p.policy
+        FROM readings r
+        LEFT JOIN policy_versions FOR SYSTEM_TIME AS OF r.event_time AS p
+          ON p.rule_set = r.rule_set""");
+
+    var resultsByDevice =
+        collect(
+                """
+                SELECT device, matched, error, rowtime = event_time AS keeps_event_time
+                FROM cel_evaluate(
+                  input   => TABLE readings_with_policy,
+                  policy  => DESCRIPTOR(policy),
+                  on_time => DESCRIPTOR(event_time))""")
+            .stream()
+            .collect(Collectors.toMap(row -> (String) row.getField(0), row -> row));
+
+    assertThat(resultsByDevice).hasSize(8);
+    assertThat(resultsByDevice.values())
+        .allSatisfy(row -> assertThat(row.getField(3)).isEqualTo(true));
+
+    // d1 and d2 have the same values: the policy of 12:00 lowers the threshold from 80 to 75.
+    assertMatched(resultsByDevice, "d1", false);
+    assertMatched(resultsByDevice, "d2", true);
+    assertMatched(resultsByDevice, "d3", false);
+
+    // A DATE column is a timestamp at midnight UTC: 2025-05-01 is before 2025-06-01.
+    assertMatched(resultsByDevice, "d6", true);
+
+    // A NULL column without a null check, a syntax error, and a TIME column fail per row.
+    assertError(resultsByDevice, "d4", "No matching overload for function '_>_'");
+    assertError(resultsByDevice, "d5", "mismatched input '<EOF>'");
+    assertError(resultsByDevice, "d8", "Column 'opens_at' has the type TIME");
+
+    // No policy version for the rule set: the LEFT JOIN gives a NULL policy.
+    var withoutPolicy = resultsByDevice.get("d7");
+    assertThat(withoutPolicy.getField(1)).isNull();
+    assertThat(withoutPolicy.getField(2)).isNull();
+  }
+
+  @Test
+  void givenCompiledPlan_whenLoadedAndExecuted_thenPoliciesAreEvaluated() throws Exception {
+    tEnv.executeSql(
+        """
+        CREATE TABLE generated_readings (
+          temp INT,
+          status STRING
+        ) WITH ('connector' = 'datagen', 'number-of-rows' = '20', 'fields.temp.min' = '0',
+                'fields.temp.max' = '100')""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW generated_readings_with_policy AS
+        SELECT temp, status, 'temp >= 0 && temp <= 100' AS policy FROM generated_readings""");
+    tEnv.executeSql(
+        "CREATE TABLE evaluated (matched BOOLEAN, error STRING) WITH ('connector' = 'blackhole')");
+
+    var compiledPlan =
+        tEnv.compilePlanSql(
+                """
+                INSERT INTO evaluated
+                SELECT matched, error FROM cel_evaluate(
+                  input  => TABLE generated_readings_with_policy,
+                  policy => DESCRIPTOR(policy))""")
+            .asJsonString();
+
+    assertThat(compiledPlan).contains("\"systemName\" : \"cel_evaluate\"");
+    tEnv.loadPlan(PlanReference.fromJsonString(compiledPlan)).execute().await();
+  }
+
+  private static void assertMatched(
+      Map<String, Row> resultsByDevice, String device, boolean expectedMatched) {
+    var result = resultsByDevice.get(device);
+    assertThat(result.getField(1)).as("matched of %s", device).isEqualTo(expectedMatched);
+    assertThat(result.getField(2)).as("error of %s", device).isNull();
+  }
+
+  private static void assertError(
+      Map<String, Row> resultsByDevice, String device, String expectedError) {
+    var result = resultsByDevice.get(device);
+    assertThat(result.getField(1)).as("matched of %s", device).isNull();
+    assertThat((String) result.getField(2)).as("error of %s", device).contains(expectedError);
+  }
+}
