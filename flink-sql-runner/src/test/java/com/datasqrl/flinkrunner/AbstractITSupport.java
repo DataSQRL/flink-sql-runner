@@ -118,10 +118,14 @@ public class AbstractITSupport {
             .withFileSystemBind("target/test-classes/udfs", "/it/udfs", BindMode.READ_ONLY)
             .withCommand("bash", "-c", "bin/start-cluster.sh && tail -f /dev/null")
             .dependsOn(postgresContainer, redpandaContainer);
+    configure(flinkContainer);
     flinkContainer.start();
 
     client = createClient();
   }
+
+  /** Lets a test class add what only its tests need to the Flink container before it starts. */
+  protected void configure(GenericContainer<?> flinkContainer) {}
 
   @AfterAll
   protected void teardown() {
