@@ -29,7 +29,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.compress.archivers.ArchiveEntry;
@@ -55,6 +57,10 @@ public class AbstractITSupport {
   protected static final String CONTAINER_TEST_OUT_PATH = "/tmp/test-out";
   protected static final int FLINK_PORT = 8081;
   protected static final int REDPANDA_PORT = 9092;
+
+  /** The job statuses after which a job holds no task slot. */
+  private static final Set<JobStatus> TERMINAL_JOB_STATUSES =
+      EnumSet.of(JobStatus.CANCELED, JobStatus.FINISHED, JobStatus.FAILED);
 
   private static final Network sharedNetwork = Network.newNetwork();
 
@@ -150,18 +156,33 @@ public class AbstractITSupport {
         .ignoreExceptions()
         .until(() -> client.getJobsOverview() != null);
 
-    final var statusOverview = client.getJobIdsWithStatusesOverview();
-    statusOverview
-        .getJobs()
-        .forEach(
-            jobIdWithStatus -> {
-              try {
-                client.cancelJob(jobIdWithStatus.getId(), TerminationMode.CANCEL);
-              } catch (ApiException ignored) {
-              }
-            });
+    cancelRunningJobs(client);
 
     return client;
+  }
+
+  /**
+   * Cancels every job on the cluster and waits until no job holds a task slot. A streaming job
+   * never finishes, so the jobs of earlier tests hold their slots until they are cancelled.
+   */
+  protected static void cancelRunningJobs(FlinkApi flinkClient) throws ApiException {
+    for (var jobIdWithStatus : flinkClient.getJobIdsWithStatusesOverview().getJobs()) {
+      if (!TERMINAL_JOB_STATUSES.contains(jobIdWithStatus.getStatus())) {
+        try {
+          flinkClient.cancelJob(jobIdWithStatus.getId(), TerminationMode.CANCEL);
+        } catch (ApiException ignored) {
+          // The job ended before the cancel request.
+        }
+      }
+    }
+
+    await()
+        .atMost(60, SECONDS)
+        .pollInterval(500, MILLISECONDS)
+        .until(
+            () ->
+                flinkClient.getJobIdsWithStatusesOverview().getJobs().stream()
+                    .allMatch(job -> TERMINAL_JOB_STATUSES.contains(job.getStatus())));
   }
 
   protected String flinkRun(String... sqlRunnerArgs) throws Exception {

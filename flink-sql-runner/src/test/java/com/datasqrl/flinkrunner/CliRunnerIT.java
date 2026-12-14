@@ -87,6 +87,8 @@ class CliRunnerIT extends AbstractITSupport {
 
   @Test
   void givenCelSqlScript_whenExecuting_thenPoliciesAreEvaluatedInTheImage() throws Exception {
+    // The streaming jobs of the other tests hold the task slots, so the CEL job would never start.
+    cancelRunningJobs(client);
     flinkRun("--sqlfile", "/it/sqlfile/cel.sql");
 
     // Each printed row: device, grammar_error, matched, error, policy_error. A CEL error spans
