@@ -26,6 +26,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -65,6 +67,34 @@ public class CelEvaluatePlan implements Serializable {
   /** Passed as the policy column index when every column is a policy variable. */
   static final int NO_POLICY_COLUMN = -1;
 
+  /** The form of a CEL identifier, the only form of name that a policy can read. */
+  private static final Pattern CEL_IDENTIFIER = Pattern.compile("[_a-zA-Z][_a-zA-Z0-9]*");
+
+  /** The literals and reserved words of CEL, which the CEL parser does not read as identifiers. */
+  static final Set<String> CEL_RESERVED_WORDS =
+      Set.of(
+          "true",
+          "false",
+          "null",
+          "in",
+          "as",
+          "break",
+          "const",
+          "continue",
+          "else",
+          "for",
+          "function",
+          "if",
+          "import",
+          "let",
+          "loop",
+          "package",
+          "namespace",
+          "return",
+          "var",
+          "void",
+          "while");
+
   static final String MATCHED_COLUMN = "matched";
   static final String ERROR_COLUMN = "error";
 
@@ -79,6 +109,12 @@ public class CelEvaluatePlan implements Serializable {
    * Flink type. A policy that reads one gets an error that names the type.
    */
   private final Map<String, String> unsupportedColumnTypes;
+
+  /**
+   * The input columns that a policy cannot read, because their names are not CEL identifiers, in
+   * input order. The policy column is not one of them.
+   */
+  private final List<String> nonIdentifierColumnNames;
 
   /**
    * One input column that a policy reads as a CEL variable of the same name.
@@ -112,12 +148,13 @@ public class CelEvaluatePlan implements Serializable {
     return new CelEvaluatePlan(
         policyColumnIndex,
         policyVariables(inputType, policyColumnIndex),
-        unsupportedColumnTypes(inputType));
+        unsupportedColumnTypes(inputType),
+        nonIdentifierColumnNames(inputType, policyColumnIndex));
   }
 
   /**
-   * Every input column except the policy column is a policy variable, if CEL has a type for it. A
-   * policy that reads another column fails to compile with "undeclared reference".
+   * Every input column except the policy column is a policy variable, if CEL has a type for it and
+   * its name is a CEL identifier. A policy that reads another column fails to compile.
    *
    * @param policyColumnIndex the column to leave out, or {@link #NO_POLICY_COLUMN}
    */
@@ -125,10 +162,11 @@ public class CelEvaluatePlan implements Serializable {
     var policyVariables = new ArrayList<PolicyVariable>();
     for (var columnIndex = 0; columnIndex < inputType.getFieldCount(); columnIndex++) {
       var columnType = inputType.getTypeAt(columnIndex);
-      if (columnIndex != policyColumnIndex && CelTypeMapping.celType(columnType).isPresent()) {
-        policyVariables.add(
-            new PolicyVariable(
-                inputType.getFieldNames().get(columnIndex), columnIndex, columnType));
+      var columnName = inputType.getFieldNames().get(columnIndex);
+      if (columnIndex != policyColumnIndex
+          && isCelIdentifier(columnName)
+          && CelTypeMapping.celType(columnType).isPresent()) {
+        policyVariables.add(new PolicyVariable(columnName, columnIndex, columnType));
       }
     }
     return List.copyOf(policyVariables);
@@ -143,6 +181,28 @@ public class CelEvaluatePlan implements Serializable {
       }
     }
     return Collections.unmodifiableMap(unsupportedColumnTypes);
+  }
+
+  /**
+   * The names of the input columns, except the policy column, that are not CEL identifiers, in
+   * input order. A column named {@code my-col}, {@code 1st} or {@code in} is one of them.
+   *
+   * @param policyColumnIndex the column to leave out, or {@link #NO_POLICY_COLUMN}
+   */
+  static List<String> nonIdentifierColumnNames(RowType inputType, int policyColumnIndex) {
+    var nonIdentifierColumnNames = new ArrayList<String>();
+    for (var columnIndex = 0; columnIndex < inputType.getFieldCount(); columnIndex++) {
+      var columnName = inputType.getFieldNames().get(columnIndex);
+      if (columnIndex != policyColumnIndex && !isCelIdentifier(columnName)) {
+        nonIdentifierColumnNames.add(columnName);
+      }
+    }
+    return List.copyOf(nonIdentifierColumnNames);
+  }
+
+  /** A CEL identifier starts with a letter or {@code _} and is not a reserved word of CEL. */
+  static boolean isCelIdentifier(String name) {
+    return CEL_IDENTIFIER.matcher(name).matches() && !CEL_RESERVED_WORDS.contains(name);
   }
 
   // ------------------------------------------------------------------------------------------

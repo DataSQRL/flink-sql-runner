@@ -18,10 +18,15 @@ package com.datasqrl.flinkrunner.stdlib.cel;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Which input columns {@link CelEvaluatePlan} makes policy variables, and which it cannot. */
 class CelEvaluatePlanTest {
@@ -77,5 +82,51 @@ class CelEvaluatePlanTest {
     assertThat(CelEvaluatePlan.unsupportedColumnTypes(inputWithTwoUnsupportedColumns))
         .containsExactly(
             Map.entry("closes_at", "TIME(0)"), Map.entry("warranty", "INTERVAL YEAR(2) TO MONTH"));
+  }
+
+  @Test
+  void givenColumnNamesThatAreNotCelIdentifiers_whenDerived_thenTheyAreListedAndAreNotVariables() {
+    var inputWithNonIdentifierNames =
+        (RowType)
+            DataTypes.ROW(
+                    DataTypes.FIELD("my-col", DataTypes.INT()),
+                    DataTypes.FIELD("temp", DataTypes.INT()),
+                    DataTypes.FIELD("in", DataTypes.INT()),
+                    DataTypes.FIELD("policy text", DataTypes.STRING()),
+                    DataTypes.FIELD("1st", DataTypes.INT()))
+                .getLogicalType();
+    var policyColumnIndex = 3;
+
+    assertThat(CelEvaluatePlan.policyVariables(inputWithNonIdentifierNames, policyColumnIndex))
+        .extracting(PolicyVariable::name)
+        .containsExactly("temp");
+    assertThat(
+            CelEvaluatePlan.nonIdentifierColumnNames(
+                inputWithNonIdentifierNames, policyColumnIndex))
+        .containsExactly("my-col", "in", "1st");
+  }
+
+  static Stream<String> columnNames() {
+    return Stream.concat(
+        Stream.of("temp", "Temp", "_temp", "temp_2", "my-col", "my col", "1st", "EXPR$0", "ümlaut"),
+        CelEvaluatePlan.CEL_RESERVED_WORDS.stream().sorted());
+  }
+
+  /**
+   * Checks {@link CelEvaluatePlan#isCelIdentifier} against the real CEL parser: a policy can read a
+   * column exactly when the check accepts its name.
+   */
+  @ParameterizedTest
+  @MethodSource("columnNames")
+  void givenColumnName_whenAPolicyReadsIt_thenItWorksExactlyForCelIdentifiers(String columnName) {
+    var columnAtIndexZero =
+        new PolicyVariable(columnName, 0, DataTypes.INT().notNull().getLogicalType());
+    var policyEvaluator = new PolicyEvaluator(List.of(columnAtIndexZero), Map.of());
+
+    var policyResult = policyEvaluator.evaluate(columnName + " == 7", Row.of(7));
+
+    assertThat(Boolean.TRUE.equals(policyResult.matched()))
+        .as("a policy reads the column '%s': %s", columnName, policyResult.error())
+        .isEqualTo(CelEvaluatePlan.isCelIdentifier(columnName));
   }
 }

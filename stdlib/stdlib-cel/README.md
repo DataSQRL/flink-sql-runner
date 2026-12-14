@@ -25,7 +25,9 @@ With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` an
 
 ## Policy variables
 
-Every input column except the policy column is a CEL variable with the same name. Its CEL type comes from its Flink type during planning:
+Every input column except the policy column is a CEL variable with the same name. Its CEL type comes from its Flink type during planning.
+
+A policy can read a column only if the column name is a CEL identifier: a letter or `_`, then letters, digits or `_`, and not a reserved word such as `in`, `null` or `if`. Rename other columns in SQL before `cel_evaluate`, for example `` `my-col` AS my_col ``. The planner logs a warning for them.
 
 | Flink type | CEL type |
 |---|---|
@@ -41,6 +43,7 @@ Every input column except the policy column is a CEL variable with the same name
 | `MAP<K, V>` with a string, integer or boolean key | `map(K, V)` |
 | `ROW` | `map(string, dyn)`, keyed by field name |
 
+- A `DECIMAL` becomes a `double`, which keeps about 15 significant digits. Compare large or exact amounts in SQL, or cast them to `STRING`.
 - A nullable scalar column is a CEL wrapper type, so a policy can test it: `temp != null && temp > 80`. Without the test, a NULL value gives an evaluation error.
 - A nullable `ARRAY`, `MAP` or `ROW` column is `dyn`. A policy can test it with `== null`, but the compiler does not check its element types.
 - `TIMESTAMP` and `DATE` have no time zone, so they are read as UTC. A date column compares at midnight UTC, not at midnight in local time: `installed_on < timestamp("2025-06-01T00:00:00Z")`. To compare in another time zone, convert the column in SQL first.
@@ -125,6 +128,7 @@ When the input has columns that no policy can read, the planner logs one warning
 
 ```text
 cel_evaluate: policies cannot read these columns, because CEL has no type for them: opens_at (TIME(0)). Convert them in SQL before cel_evaluate to make them readable.
+cel_evaluate: policies cannot read these columns, because their names are not CEL identifiers: max-temp. Rename them in SQL before cel_evaluate, for example `my-col` AS my_col.
 ```
 
 The job still starts. Only a policy that reads such a column fails, at runtime, with the error in the `error` column.

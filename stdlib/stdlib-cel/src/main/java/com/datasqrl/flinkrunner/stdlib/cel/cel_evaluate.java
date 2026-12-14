@@ -72,8 +72,8 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
 
   private static final long serialVersionUID = 1L;
 
-  /** The unsupported-column lists that this JVM already logged a warning for. */
-  private static final Set<String> LOGGED_UNSUPPORTED_COLUMN_WARNINGS =
+  /** The warnings about unreadable columns that this JVM already logged. */
+  private static final Set<String> LOGGED_UNREADABLE_COLUMN_WARNINGS =
       ConcurrentHashMap.newKeySet();
 
   /**
@@ -106,7 +106,7 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
         .outputTypeStrategy(
             callContext -> {
               var callPlan = CelEvaluatePlan.fromCallContext(callContext);
-              warnOnceAboutUnsupportedColumns(callPlan);
+              warnOnceAboutUnreadableColumns(callPlan);
               return Optional.of(callPlan.outputDataType());
             })
         .build();
@@ -124,21 +124,31 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
    * <p>Type inference is the only planning step that also runs when SQRL compiles a plan, but it
    * runs several times for one call. So each warning is logged once per JVM.
    */
-  private static void warnOnceAboutUnsupportedColumns(CelEvaluatePlan callPlan) {
+  private static void warnOnceAboutUnreadableColumns(CelEvaluatePlan callPlan) {
     var unsupportedColumnTypes = callPlan.getUnsupportedColumnTypes();
-    if (unsupportedColumnTypes.isEmpty()) {
-      return;
+    if (!unsupportedColumnTypes.isEmpty()) {
+      var unsupportedColumns =
+          unsupportedColumnTypes.entrySet().stream()
+              .map(column -> "%s (%s)".formatted(column.getKey(), column.getValue()))
+              .collect(Collectors.joining(", "));
+      warnOnce(
+          "cel_evaluate: policies cannot read these columns, because CEL has no type for them: %s."
+                  .formatted(unsupportedColumns)
+              + " Convert them in SQL before cel_evaluate to make them readable.");
     }
 
-    var unsupportedColumns =
-        unsupportedColumnTypes.entrySet().stream()
-            .map(column -> "%s (%s)".formatted(column.getKey(), column.getValue()))
-            .collect(Collectors.joining(", "));
-    if (LOGGED_UNSUPPORTED_COLUMN_WARNINGS.add(unsupportedColumns)) {
-      log.warn(
-          "cel_evaluate: policies cannot read these columns, because CEL has no type for them: {}."
-              + " Convert them in SQL before cel_evaluate to make them readable.",
-          unsupportedColumns);
+    var nonIdentifierColumnNames = callPlan.getNonIdentifierColumnNames();
+    if (!nonIdentifierColumnNames.isEmpty()) {
+      warnOnce(
+          "cel_evaluate: policies cannot read these columns, because their names are not CEL"
+              + " identifiers: %s.".formatted(String.join(", ", nonIdentifierColumnNames))
+              + " Rename them in SQL before cel_evaluate, for example `my-col` AS my_col.");
+    }
+  }
+
+  private static void warnOnce(String warning) {
+    if (LOGGED_UNREADABLE_COLUMN_WARNINGS.add(warning)) {
+      log.warn(warning);
     }
   }
 

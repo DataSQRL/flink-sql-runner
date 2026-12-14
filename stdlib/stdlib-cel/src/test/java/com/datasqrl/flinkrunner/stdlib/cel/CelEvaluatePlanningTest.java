@@ -137,6 +137,33 @@ class CelEvaluatePlanningTest {
   }
 
   @Test
+  void givenColumnNameThatIsNotACelIdentifier_whenPlanCompiledTwice_thenOneWarningNamesTheColumn() {
+    // The column name is used only here, because each warning is logged once per JVM.
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_hyphen_name AS
+        SELECT device, temp AS `max-temp`, 'temp > 80' AS policy
+        FROM readings_without_time_columns""");
+    tEnv.executeSql(
+        "CREATE TABLE evaluated_hyphen (matched BOOLEAN, error STRING)"
+            + " WITH ('connector' = 'blackhole')");
+    var insert =
+        "INSERT INTO evaluated_hyphen SELECT matched, error FROM cel_evaluate("
+            + "input => TABLE readings_with_hyphen_name, policy => DESCRIPTOR(policy))";
+
+    try (var logs = LogCapture.of(cel_evaluate.class)) {
+      tEnv.compilePlanSql(insert);
+      tEnv.compilePlanSql(insert);
+
+      assertThat(logs.messages())
+          .containsExactly(
+              "cel_evaluate: policies cannot read these columns, because their names are not CEL"
+                  + " identifiers: max-temp. Rename them in SQL before cel_evaluate, for example"
+                  + " `my-col` AS my_col.");
+    }
+  }
+
+  @Test
   void givenOnlyColumnsWithCelType_whenPlanned_thenNoWarningIsLogged() {
     try (var logs = LogCapture.of(cel_evaluate.class)) {
       tEnv.explainSql(
