@@ -112,11 +112,11 @@ The call fails during planning when:
 
 `cel_evaluate` finds a bad policy only when a row uses it. `cel_check(policy, variables_type [, output_type])` finds it when the policy is submitted. It is a scalar function: it compiles the policy and returns the compile error, or NULL when the policy is valid. It does not evaluate the policy.
 
-The second argument is a string literal with a Flink `ROW` type. Each field is a policy variable, with the same type mapping as above. Use the columns that `cel_evaluate` gets, without the policy column:
+The second argument is a string literal with a Flink `ROW` type. Each field is a policy variable, with the same type mapping as above. Use the columns that `cel_evaluate` gets, with the same types and the same `NOT NULL` markers, without the policy column:
 
 ```sql
 _PolicyChecked := SELECT *,
-    cel_check(policy, 'ROW<device STRING, temp INT, status STRING>') AS policy_error
+    cel_check(policy, 'ROW<device STRING NOT NULL, temp INT, status STRING>') AS policy_error
   FROM PolicySubmission;
 
 _PolicyAccepted := SELECT * FROM _PolicyChecked WHERE policy_error IS NULL;
@@ -133,6 +133,14 @@ _ReadingPolicyCur := DISTINCT _PolicyAccepted ON rule_set ORDER BY updated_at DE
 | NULL | NULL, so a NULL policy passes, as in a SQL `CHECK` constraint |
 
 - Keep `variables_type` equal to the columns of the `cel_evaluate` input, without the policy column. If a column is missing from `variables_type`, `cel_check` rejects a policy that `cel_evaluate` accepts.
+- Copy each `NOT NULL` marker too. To see the exact types, run `DESCRIBE` on the `cel_evaluate` input table. The reason: CEL has no "nullable" flag like Flink has. So a nullable column and a `NOT NULL` column get different CEL types, and a policy can compile against one and fail against the other:
+
+  | Flink type | CEL type | `temp == null` |
+  |---|---|---|
+  | `INT` | `wrapper(int)` | compiles |
+  | `INT NOT NULL` | `int` | fails: `found no matching overload for '_==_' applied to '(int, null)'` |
+
+  Example: the input has `temp INT NOT NULL`, but `variables_type` is `'ROW<temp INT>'`. Then `cel_check` accepts `temp == null`, and `cel_evaluate` rejects it on every row. The same applies to an `ARRAY` or `MAP` column. A nullable one is `dyn`, so `cel_check` does not check its elements.
 - A rejected policy never reaches the versioned table, so the policy in force stays the last valid one.
 - Return `policy_error` to the submitter, for example in the API result or an audit table.
 - For a policy with an `output_type`, give the same type as the third argument: `cel_check(policy, 'ROW<temp INT>', 'STRING')`. The default is `'BOOLEAN'`.

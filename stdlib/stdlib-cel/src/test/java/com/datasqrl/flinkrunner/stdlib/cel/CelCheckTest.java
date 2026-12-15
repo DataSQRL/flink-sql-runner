@@ -85,6 +85,32 @@ class CelCheckTest {
     }
   }
 
+  /**
+   * CEL has no nullable flag, so INT is wrapper(int) and INT NOT NULL is int. The result of the
+   * check depends on the NOT NULL markers in the variables type, so they must match the input of
+   * cel_evaluate.
+   */
+  @ParameterizedTest(name = "{0}: {1}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          ROW<temp INT>                            | temp == null          |
+          ROW<temp INT NOT NULL>                   | temp == null          | found no matching overload for '_==_' applied to '(int, null)'
+          ROW<tags ARRAY<STRING>>                  | tags.exists(t, t > 5) |
+          ROW<tags ARRAY<STRING> NOT NULL>         | tags.exists(t, t > 5) | found no matching overload for '_>_' applied to '(wrapper(string), int)'
+          """)
+  void givenNotNullMarker_whenChecked_thenTheResultDependsOnIt(
+      String variablesType, String policy, String expectedError) {
+    var checkResult = function.eval(policy, variablesType);
+
+    if (expectedError == null) {
+      assertThat(checkResult).isNull();
+    } else {
+      assertThat(checkResult).contains(expectedError);
+    }
+  }
+
   /** A ROW variable is a struct, so cel_check rejects a wrong field name before it is in force. */
   @Test
   void givenPolicyReadingAnUnknownRowField_whenChecked_thenResultIsTheCompileError() {

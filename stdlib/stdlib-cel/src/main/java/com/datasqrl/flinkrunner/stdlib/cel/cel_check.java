@@ -50,6 +50,13 @@ import org.apache.flink.table.types.logical.RowType;
  * output type as the {@code output_type} argument of {@code cel_evaluate}, and the default is
  * {@code 'BOOLEAN'}. A missing or invalid type fails during planning.
  *
+ * <p>The ROW type must have the same field types as the {@code cel_evaluate} input, also each
+ * {@code NOT NULL} marker. CEL has no "nullable" flag like Flink has, so {@code INT} becomes {@code
+ * wrapper(int)} and {@code INT NOT NULL} becomes {@code int}. If the markers differ, the two
+ * functions compile a policy against different CEL types: with {@code ROW<temp INT>}, this function
+ * accepts {@code temp == null}, but {@code cel_evaluate} rejects it for a {@code temp INT NOT NULL}
+ * column.
+ *
  * <p><b>Grammar-only form.</b> Checks only that the policy is valid CEL. It does not know the
  * columns, so it accepts a policy with an unknown column, a type mismatch or a wrong result type,
  * and that policy then fails on every row in {@code cel_evaluate}. Use it only where the columns
