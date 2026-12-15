@@ -406,4 +406,16 @@ class PolicyEvaluatorTest {
     assertThat(policyResult.error()).isNull();
     assertThat(policyResult.output()).isEqualTo(new String[] {null});
   }
+
+  /** An exception that the evaluator does not expect gives an error row, not a failed job. */
+  @Test
+  void givenValueOfTheWrongJavaClass_whenEvaluated_thenErrorIsReported() {
+    var readingWithTextTemperature = reading(90, "ACTIVE");
+    readingWithTextTemperature.setField(2, "hot");
+
+    var policyResult = evaluate("temp > 80", readingWithTextTemperature);
+
+    assertThat(policyResult.output()).isNull();
+    assertThat(policyResult.error()).startsWith("Internal error: java.lang.ClassCastException");
+  }
 }

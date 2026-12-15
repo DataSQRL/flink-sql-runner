@@ -200,6 +200,8 @@ final class PolicyEvaluator {
       policyResult = compiledPolicy.program().eval(celVariables(input));
     } catch (CelEvaluationException evaluationError) {
       return PolicyResult.failed(evaluationError.getMessage());
+    } catch (RuntimeException unexpectedError) {
+      return PolicyResult.failed(internalError(unexpectedError));
     }
 
     // The output column is nullable, but a NULL output with no error means "no policy". The
@@ -214,7 +216,18 @@ final class PolicyEvaluator {
       return PolicyResult.of(CelTypeMapping.flinkValue(policyResult, outputDataType));
     } catch (IllegalArgumentException outputTypeMismatch) {
       return PolicyResult.failed(outputTypeMismatch.getMessage());
+    } catch (RuntimeException unexpectedError) {
+      return PolicyResult.failed(internalError(unexpectedError));
     }
+  }
+
+  /**
+   * The error message for an exception that this class does not expect, for example from a bug in
+   * the value conversion. It goes into {@code cel_error} like any other error, so one row cannot
+   * fail the job.
+   */
+  private static String internalError(RuntimeException unexpectedError) {
+    return "Internal error: " + unexpectedError;
   }
 
   /** Returns the cached compilation of a policy, and compiles it on first use. */
@@ -230,6 +243,8 @@ final class PolicyEvaluator {
       return new CompiledPolicy(null, explainUnsupportedColumn(compileError.getMessage()));
     } catch (CelEvaluationException programError) {
       return new CompiledPolicy(null, programError.getMessage());
+    } catch (RuntimeException unexpectedError) {
+      return new CompiledPolicy(null, internalError(unexpectedError));
     }
   }
 
