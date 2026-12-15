@@ -16,16 +16,19 @@
 package com.datasqrl.flinkrunner.stdlib.cel;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /** Which input columns {@link CelEvaluatePlan} makes policy variables, and which it cannot. */
@@ -158,12 +161,52 @@ class CelEvaluatePlanTest {
   void givenColumnName_whenAPolicyReadsIt_thenItWorksExactlyForCelIdentifiers(String columnName) {
     var columnAtIndexZero =
         new PolicyVariable(columnName, 0, DataTypes.INT().notNull().getLogicalType());
-    var policyEvaluator = new PolicyEvaluator(List.of(columnAtIndexZero), Map.of());
+    var policyEvaluator =
+        new PolicyEvaluator(
+            List.of(columnAtIndexZero), Map.of(), DataTypes.BOOLEAN().getLogicalType());
 
     var policyResult = policyEvaluator.evaluate(columnName + " == 7", Row.of(7));
 
-    assertThat(Boolean.TRUE.equals(policyResult.matched()))
+    assertThat(Boolean.TRUE.equals(policyResult.output()))
         .as("a policy reads the column '%s': %s", columnName, policyResult.error())
         .isEqualTo(PolicyEvaluator.isCelIdentifier(columnName));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          BOOLEAN NOT NULL               | BOOLEAN
+          STRING                         | STRING
+          DECIMAL(10, 2)                 | DECIMAL(10, 2)
+          ARRAY<INT NOT NULL>            | ARRAY<INT NOT NULL>
+          MAP<STRING, ARRAY<DOUBLE>>     | MAP<STRING, ARRAY<DOUBLE>>
+          TIMESTAMP_LTZ(3)               | TIMESTAMP_LTZ(3)
+          """)
+  void givenSupportedOutputType_whenParsed_thenTheColumnTypeIsNullable(
+      String outputType, String expectedColumnType) {
+    assertThat(CelEvaluatePlan.parseOutputType(outputType, "test").asSummaryString())
+        .isEqualTo(expectedColumnType);
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      quoteCharacter = '"',
+      textBlock =
+          """
+          ROW<a INT>           | a policy cannot return the type ROW<`a` INT>
+          DATE                 | a policy cannot return the type DATE
+          ARRAY<DATE>          | a policy cannot return the type ARRAY<DATE>
+          MAP<DOUBLE, STRING>  | a policy cannot return the type MAP<DOUBLE, STRING>
+          TIME                 | a policy cannot return the type TIME(0)
+          STRNG                | 'STRNG' is not a valid Flink type
+          """)
+  void givenUnsupportedOutputType_whenParsed_thenValidationFails(
+      String outputType, String expectedMessage) {
+    assertThatThrownBy(() -> CelEvaluatePlan.parseOutputType(outputType, "test"))
+        .isInstanceOf(ValidationException.class)
+        .hasMessageContaining(expectedMessage);
   }
 }

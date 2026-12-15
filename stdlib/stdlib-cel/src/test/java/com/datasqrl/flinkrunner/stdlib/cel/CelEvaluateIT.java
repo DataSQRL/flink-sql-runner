@@ -213,7 +213,7 @@ class CelEvaluateIT {
     var resultsByDevice =
         collect(
                 """
-                SELECT device, cel_matched, cel_error, rowtime = event_time AS keeps_event_time
+                SELECT device, cel_output, cel_error, rowtime = event_time AS keeps_event_time
                 FROM cel_evaluate(
                   input   => TABLE readings_with_policy,
                   policy  => DESCRIPTOR(policy),
@@ -226,12 +226,12 @@ class CelEvaluateIT {
         .allSatisfy(row -> assertThat(row.getField(3)).isEqualTo(true));
 
     // d1 and d2 have the same values: the policy of 12:00 lowers the threshold from 80 to 75.
-    assertMatched(resultsByDevice, "d1", false);
-    assertMatched(resultsByDevice, "d2", true);
-    assertMatched(resultsByDevice, "d3", false);
+    assertOutput(resultsByDevice, "d1", false);
+    assertOutput(resultsByDevice, "d2", true);
+    assertOutput(resultsByDevice, "d3", false);
 
     // A DATE column is a timestamp at midnight UTC: 2025-05-01 is before 2025-06-01.
-    assertMatched(resultsByDevice, "d6", true);
+    assertOutput(resultsByDevice, "d6", true);
 
     // A NULL column without a null check, a syntax error, and a TIME column fail per row.
     assertError(resultsByDevice, "d4", "No matching overload for function '_>_'");
@@ -288,6 +288,50 @@ class CelEvaluateIT {
   }
 
   @Test
+  void givenStringAndMapOutputTypes_whenEvaluated_thenOutputIsThePolicyResult() throws Exception {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_message_policy AS
+        SELECT * FROM (VALUES
+          ('d1', 90, 'temp > 80 ? "too hot" : "ok"'),
+          ('d2', 70, 'temp > 80 ? "too hot" : "ok"'),
+          ('d3', 90, 'temp > 80')) AS readings(device, temp, policy)""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_alert_policy AS
+        SELECT device, temp,
+               '{"device": device, "severity": temp > 80 ? "high" : "low"}' AS policy
+        FROM readings_with_message_policy""");
+
+    var messagesByDevice =
+        collect(
+                """
+                SELECT device, cel_output, cel_error FROM cel_evaluate(
+                  input       => TABLE readings_with_message_policy,
+                  policy      => DESCRIPTOR(policy),
+                  output_type => 'STRING')""")
+            .stream()
+            .collect(Collectors.toMap(row -> (String) row.getField(0), row -> row));
+    var alerts =
+        collect(
+            """
+            SELECT cel_output FROM cel_evaluate(
+              input       => TABLE readings_with_alert_policy,
+              policy      => DESCRIPTOR(policy),
+              output_type => 'MAP<STRING, STRING>')""");
+
+    assertOutput(messagesByDevice, "d1", "too hot");
+    assertOutput(messagesByDevice, "d2", "ok");
+    assertError(messagesByDevice, "d3", "expected type 'string' but found 'bool'");
+    assertThat(alerts)
+        .extracting(row -> row.getField(0))
+        .containsExactlyInAnyOrder(
+            Map.of("device", "d1", "severity", "high"),
+            Map.of("device", "d2", "severity", "low"),
+            Map.of("device", "d3", "severity", "high"));
+  }
+
+  @Test
   void givenCompiledPlan_whenLoadedAndExecuted_thenPoliciesAreEvaluated() throws Exception {
     tEnv.executeSql(
         """
@@ -299,34 +343,35 @@ class CelEvaluateIT {
     tEnv.executeSql(
         """
         CREATE TEMPORARY VIEW generated_readings_with_policy AS
-        SELECT temp, status, 'temp >= 0 && temp <= 100' AS policy FROM generated_readings""");
+        SELECT temp, status, 'temp > 50 ? "high" : "low"' AS policy FROM generated_readings""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated (cel_matched BOOLEAN, cel_error STRING) WITH ('connector' = 'blackhole')");
+        "CREATE TABLE evaluated (cel_output STRING, cel_error STRING) WITH ('connector' = 'blackhole')");
 
     var compiledPlan =
         tEnv.compilePlanSql(
                 """
                 INSERT INTO evaluated
-                SELECT cel_matched, cel_error FROM cel_evaluate(
-                  input  => TABLE generated_readings_with_policy,
-                  policy => DESCRIPTOR(policy))""")
+                SELECT cel_output, cel_error FROM cel_evaluate(
+                  input       => TABLE generated_readings_with_policy,
+                  policy      => DESCRIPTOR(policy),
+                  output_type => 'STRING')""")
             .asJsonString();
 
     assertThat(compiledPlan).contains("\"systemName\" : \"cel_evaluate\"");
     tEnv.loadPlan(PlanReference.fromJsonString(compiledPlan)).execute().await();
   }
 
-  private static void assertMatched(
-      Map<String, Row> resultsByDevice, String device, boolean expectedMatched) {
+  private static void assertOutput(
+      Map<String, Row> resultsByDevice, String device, Object expectedOutput) {
     var result = resultsByDevice.get(device);
-    assertThat(result.getField(1)).as("cel_matched of %s", device).isEqualTo(expectedMatched);
+    assertThat(result.getField(1)).as("cel_output of %s", device).isEqualTo(expectedOutput);
     assertThat(result.getField(2)).as("error of %s", device).isNull();
   }
 
   private static void assertError(
       Map<String, Row> resultsByDevice, String device, String expectedError) {
     var result = resultsByDevice.get(device);
-    assertThat(result.getField(1)).as("cel_matched of %s", device).isNull();
+    assertThat(result.getField(1)).as("cel_output of %s", device).isNull();
     assertThat((String) result.getField(2)).as("error of %s", device).contains(expectedError);
   }
 }

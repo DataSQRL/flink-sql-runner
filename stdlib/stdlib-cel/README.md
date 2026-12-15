@@ -14,14 +14,41 @@ ReadingsWithPolicy := SELECT r.device, r.temp, r.status, r.event_time, p.policy
   JOIN _ReadingPolicyCur FOR SYSTEM_TIME AS OF r.event_time AS p
     ON p.rule_set = r.rule_set;
 
-ReadingResult := SELECT device, event_time, cel_matched, cel_error
+ReadingResult := SELECT device, event_time, cel_output, cel_error
   FROM cel_evaluate(
     input   => TABLE ReadingsWithPolicy,
     policy  => DESCRIPTOR(policy),       -- exactly one STRING column
     on_time => DESCRIPTOR(event_time));  -- required if the input has an event-time attribute
 ```
 
-With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `cel_matched = true`.
+With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `cel_output = true`.
+
+## Output type
+
+By default, a policy returns a boolean. The optional `output_type` argument lets a policy return another type. It is a string literal with a Flink type:
+
+```sql
+SELECT device, cel_output AS message, cel_error
+  FROM cel_evaluate(
+    input       => TABLE ReadingsWithPolicy,
+    policy      => DESCRIPTOR(policy),
+    output_type => 'STRING');
+```
+
+| `output_type` | Policy | Reading | `cel_output` | `cel_error` |
+|---|---|---|---|---|
+| `BOOLEAN` (default) | `temp > 80 && status == "ACTIVE"` | `temp = 90`, `status = 'ACTIVE'` | `true` | NULL |
+| `STRING` | `temp > 80 ? "too hot" : "ok"` | `temp = 90` | `too hot` | NULL |
+| `MAP<STRING, STRING>` | `temp > 80 ? {"msg": "too hot", "severity": "high"} : {}` | `temp = 90` | `{msg=too hot, severity=high}` | NULL |
+| `ARRAY<STRING>` | `tags.filter(tag, tag.startsWith("eu"))` | `tags = ['eu-west', 'lab']` | `[eu-west]` | NULL |
+| `STRING` | `temp > 80` | any | NULL | `... expected type 'string' but found 'bool' ...` |
+
+- The `cel_output` column has the output type, and it is always nullable.
+- The output type can be any type in the table above, except `ROW` and `DATE`, also inside an `ARRAY` or `MAP`. A policy cannot build a `ROW` struct, so use a `MAP` for a result with several fields.
+- A policy whose result has another type fails to compile, so `cel_check` rejects it.
+- The compiler cannot check every result, for example the result of a `dyn` column or a list with mixed types such as `[temp, "x"]`. Such a result fails when it is evaluated, with an error such as `The policy returned String, but the output type is INT.`
+- An integer result that does not fit an `INT`, `SMALLINT` or `TINYINT` output fails when it is evaluated. A `DECIMAL` output rounds the CEL double to the scale, and fails if the value does not fit the precision.
+- A policy cannot return `null`. CEL also rejects `temp > 80 ? "too hot" : null`, so return an empty value, such as `""` or `{}`, for "no result".
 
 ## Policy variables
 
@@ -59,12 +86,12 @@ The output contains all input columns, followed by these appended columns, follo
 
 | Column | Type | Value |
 |---|---|---|
-| `cel_matched` | `BOOLEAN` | The result of the policy. NULL when the policy fails or is NULL. |
+| `cel_output` | the `output_type`, `BOOLEAN` by default | The result of the policy. NULL when the policy fails or is NULL. |
 | `cel_error` | `STRING` | Why the policy failed to compile or to evaluate. NULL otherwise. |
 
-| Case | `cel_matched` | `cel_error` |
+| Case | `cel_output` | `cel_error` |
 |---|---|---|
-| The policy returns a boolean | the boolean | NULL |
+| The policy returns a value | the value | NULL |
 | The policy does not compile, for example an unknown column or a type error | NULL | the compile error |
 | The evaluation fails, for example a comparison with a NULL value | NULL | the evaluation error |
 | The policy is NULL, for example no policy version matches a `LEFT JOIN` | NULL | NULL |
@@ -76,13 +103,14 @@ A failed policy never fails the job. Filter or alert on `cel_error IS NOT NULL` 
 The call fails during planning when:
 
 - `policy` names no column, more than one column, a missing column, or a column that is not a string.
-- The input already has a column named `cel_matched` or `cel_error`.
+- `output_type` is not a string literal, not a valid Flink type, or a type that a policy cannot return.
+- The input already has a column named `cel_output` or `cel_error`.
 - The input is not insert-only.
 - The input has an event-time attribute and `on_time` does not name it.
 
 ## Check a policy before it is in force: `cel_check`
 
-`cel_evaluate` finds a bad policy only when a row uses it. `cel_check(policy, variables_type)` finds it when the policy is submitted. It is a scalar function: it compiles the policy and returns the compile error, or NULL when the policy is valid. It does not evaluate the policy.
+`cel_evaluate` finds a bad policy only when a row uses it. `cel_check(policy, variables_type [, output_type])` finds it when the policy is submitted. It is a scalar function: it compiles the policy and returns the compile error, or NULL when the policy is valid. It does not evaluate the policy.
 
 The second argument is a string literal with a Flink `ROW` type. Each field is a policy variable, with the same type mapping as above. Use the columns that `cel_evaluate` gets, without the policy column:
 
@@ -107,7 +135,8 @@ _ReadingPolicyCur := DISTINCT _PolicyAccepted ON rule_set ORDER BY updated_at DE
 - Keep `variables_type` equal to the columns of the `cel_evaluate` input, without the policy column. If a column is missing from `variables_type`, `cel_check` rejects a policy that `cel_evaluate` accepts.
 - A rejected policy never reaches the versioned table, so the policy in force stays the last valid one.
 - Return `policy_error` to the submitter, for example in the API result or an audit table.
-- A missing, non-literal or invalid `variables_type` fails during planning.
+- For a policy with an `output_type`, give the same type as the third argument: `cel_check(policy, 'ROW<temp INT>', 'STRING')`. The default is `'BOOLEAN'`.
+- A missing, non-literal or invalid `variables_type` or output type fails during planning.
 - `cel_check` runs in Flink. A `CHECK` constraint that rejects the API call itself needs `CHECK` support in SQRL (DataSQRL/sqrl#2676) and a server that can run the function.
 
 ### Grammar-only check: `cel_check(policy)`

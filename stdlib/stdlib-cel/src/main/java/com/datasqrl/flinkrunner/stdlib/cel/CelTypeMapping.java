@@ -27,7 +27,9 @@ import dev.cel.common.types.ListType;
 import dev.cel.common.types.NullableType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.common.types.StructType;
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -38,10 +40,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.ArrayType;
+import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.MapType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.UnresolvedUserDefinedType;
+import org.apache.flink.table.types.logical.utils.LogicalTypeParser;
 import org.apache.flink.types.Row;
 
 /**
@@ -75,6 +82,12 @@ import org.apache.flink.types.Row;
  * have no CEL type: {@link #celType} returns empty for them.
  *
  * <p>The values are the external Flink values of a {@link Row}. A NULL becomes the CEL null value.
+ *
+ * <p>The mapping also works in the other direction, for the result of a policy: {@link
+ * #outputCelType} gives the CEL type that a policy must return for an output type, and {@link
+ * #flinkValue} converts the CEL result to the external Flink value. An output type can be any type
+ * in the table, except ROW and DATE, also inside an ARRAY or MAP. A policy cannot build a ROW
+ * struct, and a CEL timestamp is not a date.
  */
 final class CelTypeMapping {
 
@@ -190,6 +203,174 @@ final class CelTypeMapping {
       case ARRAY, MAP, ROW -> true;
       default -> false;
     };
+  }
+
+  /**
+   * Returns the CEL type that a policy must return for an output type, or empty if the output type
+   * is not supported. The top level is not a wrapper type, so a policy cannot return {@code null}.
+   */
+  static Optional<CelType> outputCelType(LogicalType outputType) {
+    return isSupportedOutputType(outputType) ? nonNullCelType(outputType) : Optional.empty();
+  }
+
+  private static boolean isSupportedOutputType(LogicalType outputType) {
+    return switch (outputType.getTypeRoot()) {
+      case ROW, DATE -> false;
+      default ->
+          nonNullCelType(outputType).isPresent()
+              && outputType.getChildren().stream().allMatch(CelTypeMapping::isSupportedOutputType);
+    };
+  }
+
+  /**
+   * Parses a Flink type from its SQL text, for example {@code ROW<temp INT, status STRING>}.
+   *
+   * @param errorPrefix the start of the error message, for example {@code cel_check}
+   * @throws ValidationException if the text is not a valid Flink type
+   */
+  static LogicalType parseFlinkType(String typeText, String errorPrefix) {
+    LogicalType parsedType;
+    try {
+      parsedType = LogicalTypeParser.parse(typeText, CelTypeMapping.class.getClassLoader());
+    } catch (ValidationException parseError) {
+      throw new ValidationException(
+          "%s: '%s' is not a valid Flink type. %s"
+              .formatted(errorPrefix, typeText, parseError.getMessage()),
+          parseError);
+    }
+
+    var unresolvedType = findUnresolvedType(parsedType);
+    if (unresolvedType.isPresent()) {
+      throw new ValidationException(
+          "%s: '%s' is not a valid Flink type. Unknown type: %s"
+              .formatted(errorPrefix, typeText, unresolvedType.get().asSummaryString()));
+    }
+    return parsedType;
+  }
+
+  /**
+   * The parser reads an unknown name such as {@code INTT} as a user-defined type that it cannot
+   * resolve. Finds the first such type, at any depth.
+   */
+  private static Optional<LogicalType> findUnresolvedType(LogicalType type) {
+    if (type instanceof UnresolvedUserDefinedType) {
+      return Optional.of(type);
+    }
+    for (var childType : type.getChildren()) {
+      var unresolvedChildType = findUnresolvedType(childType);
+      if (unresolvedChildType.isPresent()) {
+        return unresolvedChildType;
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Converts the CEL result of a policy to the external Flink value of the output type. A CEL null
+   * becomes NULL, if the output type is nullable.
+   *
+   * @param outputDataType the output type, with the conversion classes of the external values
+   * @throws IllegalArgumentException if the result does not fit the output type. The compiler
+   *     cannot find every such result, for example a {@code dyn} column or a list with mixed types.
+   */
+  static Object flinkValue(Object celValue, DataType outputDataType) {
+    var outputType = outputDataType.getLogicalType();
+    if (celValue == null || celValue instanceof NullValue) {
+      if (!outputType.isNullable()) {
+        throw new IllegalArgumentException(
+            "The policy returned null, but the output type is %s."
+                .formatted(outputType.asSummaryString()));
+      }
+      return null;
+    }
+
+    return switch (outputType.getTypeRoot()) {
+      case BOOLEAN -> celResult(celValue, Boolean.class, outputType);
+      case CHAR, VARCHAR -> celResult(celValue, String.class, outputType);
+      case TINYINT -> (byte) integerInRange(celValue, Byte.MIN_VALUE, Byte.MAX_VALUE, outputType);
+      case SMALLINT ->
+          (short) integerInRange(celValue, Short.MIN_VALUE, Short.MAX_VALUE, outputType);
+      case INTEGER ->
+          (int) integerInRange(celValue, Integer.MIN_VALUE, Integer.MAX_VALUE, outputType);
+      case BIGINT -> celResult(celValue, Long.class, outputType);
+      case FLOAT -> celResult(celValue, Double.class, outputType).floatValue();
+      case DOUBLE -> celResult(celValue, Double.class, outputType);
+      case DECIMAL -> decimal(celResult(celValue, Double.class, outputType), outputType);
+      case BINARY, VARBINARY -> celResult(celValue, ByteString.class, outputType).toByteArray();
+      case TIMESTAMP_WITHOUT_TIME_ZONE ->
+          LocalDateTime.ofInstant(
+              instant(celResult(celValue, Timestamp.class, outputType)), ZoneOffset.UTC);
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
+          instant(celResult(celValue, Timestamp.class, outputType));
+      case INTERVAL_DAY_TIME -> {
+        var celDuration = celResult(celValue, Duration.class, outputType);
+        yield java.time.Duration.ofSeconds(celDuration.getSeconds(), celDuration.getNanos());
+      }
+      case ARRAY -> flinkArray(celResult(celValue, List.class, outputType), outputDataType);
+      case MAP -> flinkMap(celResult(celValue, Map.class, outputType), outputDataType);
+      default ->
+          throw new IllegalArgumentException(
+              "%s is not a supported output type.".formatted(outputType.asSummaryString()));
+    };
+  }
+
+  private static <T> T celResult(Object celValue, Class<T> celClass, LogicalType outputType) {
+    if (!celClass.isInstance(celValue)) {
+      throw new IllegalArgumentException(
+          "The policy returned %s, but the output type is %s."
+              .formatted(celValue.getClass().getSimpleName(), outputType.asSummaryString()));
+    }
+    return celClass.cast(celValue);
+  }
+
+  private static long integerInRange(
+      Object celValue, long minValue, long maxValue, LogicalType outputType) {
+    long integer = celResult(celValue, Long.class, outputType);
+    if (integer < minValue || integer > maxValue) {
+      throw new IllegalArgumentException(
+          "The policy returned %d, which is out of range for the output type %s."
+              .formatted(integer, outputType.asSummaryString()));
+    }
+    return integer;
+  }
+
+  private static BigDecimal decimal(double celDouble, LogicalType outputType) {
+    var decimalType = (DecimalType) outputType;
+    var decimal =
+        BigDecimal.valueOf(celDouble).setScale(decimalType.getScale(), RoundingMode.HALF_UP);
+    if (decimal.precision() > decimalType.getPrecision()) {
+      throw new IllegalArgumentException(
+          "The policy returned %s, which is out of range for the output type %s."
+              .formatted(celDouble, outputType.asSummaryString()));
+    }
+    return decimal;
+  }
+
+  private static Instant instant(Timestamp celTimestamp) {
+    return Instant.ofEpochSecond(celTimestamp.getSeconds(), celTimestamp.getNanos());
+  }
+
+  /** The array has the conversion class of the element type, for example {@code String[]}. */
+  private static Object flinkArray(List<?> celElements, DataType arrayDataType) {
+    var elementDataType = arrayDataType.getChildren().get(0);
+    var flinkArray = Array.newInstance(elementDataType.getConversionClass(), celElements.size());
+    for (var elementIndex = 0; elementIndex < celElements.size(); elementIndex++) {
+      Array.set(
+          flinkArray, elementIndex, flinkValue(celElements.get(elementIndex), elementDataType));
+    }
+    return flinkArray;
+  }
+
+  private static Map<Object, Object> flinkMap(Map<?, ?> celEntries, DataType mapDataType) {
+    var keyDataType = mapDataType.getChildren().get(0);
+    var valueDataType = mapDataType.getChildren().get(1);
+    var flinkEntries = new LinkedHashMap<>(celEntries.size());
+    for (var celEntry : celEntries.entrySet()) {
+      flinkEntries.put(
+          flinkValue(celEntry.getKey(), keyDataType),
+          flinkValue(celEntry.getValue(), valueDataType));
+    }
+    return flinkEntries;
   }
 
   /**
