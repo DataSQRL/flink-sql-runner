@@ -15,7 +15,6 @@
  */
 package com.datasqrl.flinkrunner.stdlib.cel;
 
-import static org.apache.flink.table.api.DataTypes.BOOLEAN;
 import static org.apache.flink.table.api.DataTypes.FIELD;
 import static org.apache.flink.table.api.DataTypes.ROW;
 import static org.apache.flink.table.api.DataTypes.STRING;
@@ -37,6 +36,7 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeFamily;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
+import org.apache.flink.table.types.utils.TypeConversions;
 import org.apache.flink.types.ColumnList;
 import org.apache.flink.types.RowKind;
 
@@ -45,7 +45,8 @@ import org.apache.flink.types.RowKind;
  *
  * <p>A plan is derived from the call's {@link CallContext} during type inference, where it performs
  * all planning-time validation, and again when the function is specialized for runtime, where it
- * tells the function which column holds the policy and which columns are policy variables.
+ * tells the function which column holds the policy, which columns are policy variables and which
+ * type the policy returns.
  */
 @Getter
 @AllArgsConstructor(access = AccessLevel.PRIVATE)
@@ -55,9 +56,13 @@ public class CelEvaluatePlan implements Serializable {
 
   static final int ARG_INPUT = 0;
   static final int ARG_POLICY = 1;
+  static final int ARG_OUTPUT_TYPE = 2;
 
   /** Number of arguments declared by the function, excluding the framework's system arguments. */
-  static final int DECLARED_ARG_COUNT = 2;
+  static final int DECLARED_ARG_COUNT = 3;
+
+  /** The output type when the call has no {@code output_type} argument. */
+  static final String DEFAULT_OUTPUT_TYPE = "BOOLEAN";
 
   /** Offset of the framework's {@code on_time} argument from the end of the argument list. */
   private static final int SYSTEM_ARG_ON_TIME_OFFSET = 2;
@@ -65,7 +70,7 @@ public class CelEvaluatePlan implements Serializable {
   /** Passed as the policy column index when every column is a policy variable. */
   static final int NO_POLICY_COLUMN = -1;
 
-  static final String MATCHED_COLUMN = "cel_matched";
+  static final String OUTPUT_COLUMN = "cel_output";
   static final String ERROR_COLUMN = "cel_error";
 
   /** The index of the input column that holds the CEL policy of each row. */
@@ -87,6 +92,12 @@ public class CelEvaluatePlan implements Serializable {
   private final List<String> nonIdentifierColumnNames;
 
   /**
+   * The Flink type of the {@code cel_output} column, from the {@code output_type} argument. It is
+   * always nullable, because the column is NULL when the policy fails or the row has no policy.
+   */
+  private final LogicalType outputType;
+
+  /**
    * One input column that a policy reads as a CEL variable of the same name.
    *
    * @param columnType the Flink type, which {@link CelTypeMapping} maps to the CEL type
@@ -96,7 +107,9 @@ public class CelEvaluatePlan implements Serializable {
 
   /** The columns this function appends to the pass-through input columns. */
   public DataType outputDataType() {
-    return ROW(FIELD(MATCHED_COLUMN, BOOLEAN()), FIELD(ERROR_COLUMN, STRING()));
+    return ROW(
+        FIELD(OUTPUT_COLUMN, TypeConversions.fromLogicalToDataType(outputType)),
+        FIELD(ERROR_COLUMN, STRING()));
   }
 
   /**
@@ -119,7 +132,24 @@ public class CelEvaluatePlan implements Serializable {
         policyColumnIndex,
         policyVariables(inputType, policyColumnIndex),
         unsupportedColumnTypes(inputType),
-        nonIdentifierColumnNames(inputType, policyColumnIndex));
+        nonIdentifierColumnNames(inputType, policyColumnIndex),
+        outputType(callContext));
+  }
+
+  /**
+   * Parses and checks an output type, for example {@code STRING} or {@code MAP<STRING, STRING>}.
+   *
+   * @param errorPrefix the start of the error message, which names the function or the argument
+   * @throws ValidationException if the text is not a Flink type that a policy can return
+   */
+  static LogicalType parseOutputType(String outputTypeText, String errorPrefix) {
+    var outputType = CelTypeMapping.parseFlinkType(outputTypeText, errorPrefix);
+    if (CelTypeMapping.outputCelType(outputType).isEmpty()) {
+      throw new ValidationException(
+          "%s: a policy cannot return the type %s. Use a type that CEL can hold, other than ROW and DATE, for example STRING or MAP<STRING, STRING>."
+              .formatted(errorPrefix, outputType.asSummaryString()));
+    }
+    return outputType.copy(true);
   }
 
   /**
@@ -205,6 +235,21 @@ public class CelEvaluatePlan implements Serializable {
     return policyColumnIndex;
   }
 
+  private static LogicalType outputType(CallContext callContext) {
+    var argumentName = "`output_type`";
+    if (callContext.isArgumentNull(ARG_OUTPUT_TYPE)) {
+      return parseOutputType(DEFAULT_OUTPUT_TYPE, argumentName);
+    }
+    if (!callContext.isArgumentLiteral(ARG_OUTPUT_TYPE)) {
+      throw new ValidationException(
+          "%s: the output type must be a string literal, for example 'STRING'."
+              .formatted(argumentName));
+    }
+    var outputTypeText =
+        callContext.getArgumentValue(ARG_OUTPUT_TYPE, String.class).orElse(DEFAULT_OUTPUT_TYPE);
+    return parseOutputType(outputTypeText, argumentName);
+  }
+
   private static void checkInsertOnly(CallContext callContext) {
     var changelogMode =
         callContext.getTableSemantics(ARG_INPUT).flatMap(TableSemantics::changelogMode);
@@ -218,7 +263,7 @@ public class CelEvaluatePlan implements Serializable {
 
   private static void checkOutputNames(RowType inputType) {
     var collisions =
-        List.of(MATCHED_COLUMN, ERROR_COLUMN).stream()
+        List.of(OUTPUT_COLUMN, ERROR_COLUMN).stream()
             .filter(inputType.getFieldNames()::contains)
             .toList();
     if (!collisions.isEmpty()) {

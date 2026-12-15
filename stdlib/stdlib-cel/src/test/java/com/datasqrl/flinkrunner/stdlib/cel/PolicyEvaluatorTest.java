@@ -19,18 +19,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
 import com.datasqrl.flinkrunner.stdlib.cel.PolicyEvaluator.PolicyResult;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Compiling, caching and evaluating policies in {@link PolicyEvaluator}. */
 class PolicyEvaluatorTest {
@@ -58,11 +64,14 @@ class PolicyEvaluatorTest {
   /** The column at index 10 is a TIME, which has no CEL type. */
   private static final Map<String, String> UNSUPPORTED_COLUMN_TYPES = Map.of("opens_at", "TIME(0)");
 
+  private static final LogicalType BOOLEAN_OUTPUT = DataTypes.BOOLEAN().getLogicalType();
+
   private PolicyEvaluator policyEvaluator;
 
   @BeforeEach
   void setUp() {
-    policyEvaluator = new PolicyEvaluator(READING_VARIABLES, UNSUPPORTED_COLUMN_TYPES);
+    policyEvaluator =
+        new PolicyEvaluator(READING_VARIABLES, UNSUPPORTED_COLUMN_TYPES, BOOLEAN_OUTPUT);
   }
 
   /** A reading of device d1. The policy column (index 0) is not read by the evaluator. */
@@ -124,7 +133,7 @@ class PolicyEvaluatorTest {
   void givenNullColumn_whenPolicyComparesItWithoutNullCheck_thenErrorIsReported() {
     var policyResult = evaluate("temp > 80", reading(null, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error()).contains("No matching overload for function '_>_'");
   }
 
@@ -148,7 +157,7 @@ class PolicyEvaluatorTest {
       String name, String policy, String expectedError) {
     var policyResult = evaluate(policy, reading(90, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error()).contains(expectedError);
   }
 
@@ -156,7 +165,7 @@ class PolicyEvaluatorTest {
   void givenColumnWithoutCelType_whenPolicyReadsIt_thenErrorNamesTheColumnType() {
     var policyResult = evaluate("opens_at == null", reading(90, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error())
         .startsWith(
             "Column 'opens_at' has the type TIME(0), which a CEL policy cannot read. Convert it in"
@@ -176,9 +185,9 @@ class PolicyEvaluatorTest {
   void givenDynColumn_whenPolicyReturnsNoBoolean_thenErrorIsReported() {
     var policyResult = evaluate("tags[0]", reading(90, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error())
-        .isEqualTo("The policy returned String, but it must return a boolean.");
+        .isEqualTo("The policy returned String, but the output type is BOOLEAN.");
   }
 
   /** A ROW column is a struct, so CEL checks its fields when the policy compiles. */
@@ -195,7 +204,7 @@ class PolicyEvaluatorTest {
       String name, String policy, String expectedError) {
     var policyResult = evaluate(policy, reading(90, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error()).contains(expectedError);
   }
 
@@ -233,7 +242,7 @@ class PolicyEvaluatorTest {
             DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING())))
                 .notNull()
                 .getLogicalType());
-    var stopsEvaluator = new PolicyEvaluator(List.of(stops), Map.of());
+    var stopsEvaluator = new PolicyEvaluator(List.of(stops), Map.of(), BOOLEAN_OUTPUT);
     var route = Row.of((Object) new Row[] {Row.of("Hamburg"), Row.of("Berlin")});
 
     assertThat(stopsEvaluator.evaluate("stops.exists(stop, stop.city == \"Berlin\")", route))
@@ -254,7 +263,7 @@ class PolicyEvaluatorTest {
 
     var policyResult = evaluate(millionIterations, reading(90, "ACTIVE"));
 
-    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error())
         .contains("Iteration budget exceeded: " + PolicyEvaluator.MAX_COMPREHENSION_ITERATIONS);
   }
@@ -297,5 +306,70 @@ class PolicyEvaluatorTest {
     }
 
     assertThat(policyEvaluator.compiledPolicy(firstPolicy)).isNotSameAs(firstCompilation);
+  }
+
+  private static PolicyResult evaluate(String outputType, String policy) {
+    var outputTypeEvaluator =
+        new PolicyEvaluator(
+            READING_VARIABLES,
+            UNSUPPORTED_COLUMN_TYPES,
+            CelEvaluatePlan.parseOutputType(outputType, "test"));
+    return outputTypeEvaluator.evaluate(policy, reading(90, "ACTIVE"));
+  }
+
+  static Stream<Arguments> outputTypes() {
+    return Stream.of(
+        Arguments.of("STRING", "temp > 80 ? \"too hot\" : \"ok\"", "too hot"),
+        Arguments.of("BIGINT", "temp * 2", 180L),
+        Arguments.of("INT", "temp * 2", 180),
+        Arguments.of("DOUBLE", "amount * 2.0", 301.0),
+        Arguments.of("DECIMAL(10, 2)", "amount / 3.0", new BigDecimal("50.17")),
+        Arguments.of("BYTES", "b\"ab\"", new byte[] {'a', 'b'}),
+        Arguments.of(
+            "TIMESTAMP_LTZ(3)",
+            "event_time + duration(\"1h\")",
+            Instant.parse("2026-01-01T13:00:00Z")),
+        Arguments.of(
+            "TIMESTAMP(3)",
+            "event_time + duration(\"1h\")",
+            LocalDateTime.parse("2026-01-01T13:00:00")),
+        Arguments.of("INTERVAL DAY TO SECOND(3)", "duration(\"-1.5s\")", Duration.ofMillis(-1500)),
+        Arguments.of("ARRAY<STRING>", "tags.filter(tag, tag != \"eu\")", new String[] {"lab"}),
+        Arguments.of("ARRAY<INT>", "[temp, 1]", new Integer[] {90, 1}),
+        Arguments.of(
+            "MAP<STRING, STRING>",
+            "temp > 80 ? {\"msg\": \"too hot\", \"severity\": \"high\"} : {}",
+            Map.of("msg", "too hot", "severity", "high")),
+        Arguments.of("MAP<STRING, INT>", "{\"temp\": temp}", Map.of("temp", 90)));
+  }
+
+  @ParameterizedTest(name = "{0}: {1}")
+  @MethodSource("outputTypes")
+  void givenOutputType_whenPolicyReturnsThatType_thenOutputIsTheFlinkValue(
+      String outputType, String policy, Object expectedOutput) {
+    var policyResult = evaluate(outputType, policy);
+
+    assertThat(policyResult.error()).isNull();
+    assertThat(policyResult.output()).isEqualTo(expectedOutput);
+  }
+
+  @ParameterizedTest(name = "{0}: {1}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          STRING              | temp > 80                        | expected type 'string' but found 'bool'
+          STRING              | null                             | expected type 'string' but found 'null'
+          MAP<STRING, STRING> | {"msg": temp}                    | expected type 'map(string, wrapper(string))' but found 'map(string, wrapper(int))'
+          INT                 | temp * 100000000                 | The policy returned 9000000000, which is out of range for the output type INT.
+          ARRAY<INT>          | [temp, "x"]                      | The policy returned String, but the output type is INT.
+          STRING              | tags[0] == "lab" ? tags : "none" | The policy returned ArrayList, but the output type is STRING.
+          """)
+  void givenOutputType_whenPolicyReturnsAnotherType_thenErrorIsReported(
+      String outputType, String policy, String expectedError) {
+    var policyResult = evaluate(outputType, policy);
+
+    assertThat(policyResult.output()).isNull();
+    assertThat(policyResult.error()).contains(expectedError);
   }
 }

@@ -20,7 +20,6 @@ import dev.cel.common.CelOptions;
 import dev.cel.common.CelValidationException;
 import dev.cel.common.ast.CelExpr.ExprKind;
 import dev.cel.common.types.CelType;
-import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerBuilder;
 import dev.cel.compiler.CelCompilerFactory;
@@ -34,6 +33,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.utils.TypeConversions;
 import org.apache.flink.types.Row;
 
 /**
@@ -41,9 +43,10 @@ import org.apache.flink.types.Row;
  * evaluates them against input rows.
  *
  * <p>The variables and their types come from the plan, so a policy that reads an unknown column or
- * compares values of different types fails when it compiles, not on each row. Each policy text
- * compiles once: the result, a program or a compile error, is cached by the policy text. The cache
- * keeps the {@value #COMPILED_POLICY_CACHE_SIZE} most recently used policies.
+ * compares values of different types fails when it compiles, not on each row. So does a policy
+ * whose result type does not match the output type, for example a string for a BOOLEAN output. Each
+ * policy text compiles once: the result, a program or a compile error, is cached by the policy
+ * text. The cache keeps the {@value #COMPILED_POLICY_CACHE_SIZE} most recently used policies.
  *
  * <p>The CEL standard library has no clock function, so a policy reads time only from its input
  * columns, and a replay gives the same result.
@@ -79,18 +82,23 @@ final class PolicyEvaluator {
 
   private final List<PolicyVariable> policyVariables;
   private final Map<String, String> unsupportedColumnTypes;
+  private final DataType outputDataType;
   private final CelCompiler compiler;
   private final CelRuntime runtime;
   private final Map<String, CompiledPolicy> compiledPolicies;
 
-  /** The result of evaluating a policy against one row. */
-  record PolicyResult(Boolean matched, String error) {
+  /**
+   * The result of evaluating a policy against one row.
+   *
+   * @param output the policy result, as the external Flink value of the output type
+   */
+  record PolicyResult(Object output, String error) {
 
     /** The result of a row without a policy: nothing was evaluated, so nothing failed. */
     static final PolicyResult NO_POLICY = new PolicyResult(null, null);
 
-    static PolicyResult of(boolean matched) {
-      return new PolicyResult(matched, null);
+    static PolicyResult of(Object output) {
+      return new PolicyResult(output, null);
     }
 
     static PolicyResult failed(String error) {
@@ -103,13 +111,20 @@ final class PolicyEvaluator {
 
   /**
    * @param unsupportedColumnTypes the input columns without a CEL type, mapped to their Flink type
+   * @param outputType the Flink type of the policy result. {@link CelTypeMapping#outputCelType}
+   *     must support it.
    */
   PolicyEvaluator(
-      List<PolicyVariable> policyVariables, Map<String, String> unsupportedColumnTypes) {
+      List<PolicyVariable> policyVariables,
+      Map<String, String> unsupportedColumnTypes,
+      LogicalType outputType) {
     this.policyVariables = policyVariables;
     this.unsupportedColumnTypes = unsupportedColumnTypes;
+    this.outputDataType = TypeConversions.fromLogicalToDataType(outputType);
 
-    var compilerBuilder = policyCompilerBuilder();
+    var compilerBuilder =
+        policyCompilerBuilder()
+            .setResultType(CelTypeMapping.outputCelType(outputType).orElseThrow());
     var variableCelTypes = new ArrayList<CelType>(policyVariables.size());
     for (var policyVariable : policyVariables) {
       var variableCelType = CelTypeMapping.celType(policyVariable.columnType()).orElseThrow();
@@ -130,12 +145,11 @@ final class PolicyEvaluator {
         };
   }
 
-  /** The compiler settings that every policy uses: options, macros and a boolean result. */
+  /** The compiler settings that every policy uses: the options and the macros. */
   private static CelCompilerBuilder policyCompilerBuilder() {
     return CelCompilerFactory.standardCelCompilerBuilder()
         .setOptions(CEL_OPTIONS)
-        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
-        .setResultType(SimpleType.BOOL);
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS);
   }
 
   /** Only its parser is used, so it declares no variables. */
@@ -180,16 +194,17 @@ final class PolicyEvaluator {
       return PolicyResult.failed(compiledPolicy.compileError());
     }
 
+    Object policyResult;
     try {
-      var policyResult = compiledPolicy.program().eval(celVariables(input));
-      if (policyResult instanceof Boolean matched) {
-        return PolicyResult.of(matched);
-      }
-      return PolicyResult.failed(
-          "The policy returned %s, but it must return a boolean."
-              .formatted(policyResult.getClass().getSimpleName()));
+      policyResult = compiledPolicy.program().eval(celVariables(input));
     } catch (CelEvaluationException evaluationError) {
       return PolicyResult.failed(evaluationError.getMessage());
+    }
+
+    try {
+      return PolicyResult.of(CelTypeMapping.flinkValue(policyResult, outputDataType));
+    } catch (IllegalArgumentException outputTypeMismatch) {
+      return PolicyResult.failed(outputTypeMismatch.getMessage());
     }
   }
 

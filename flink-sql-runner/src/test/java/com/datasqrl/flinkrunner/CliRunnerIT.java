@@ -91,7 +91,7 @@ class CliRunnerIT extends AbstractITSupport {
     cancelRunningJobs(client);
     flinkRun("--sqlfile", "/it/sqlfile/cel.sql");
 
-    // Each printed row: device, grammar_error, cel_matched, cel_error, policy_error. A CEL error
+    // Each printed row: device, grammar_error, cel_output, cel_error, policy_error. A CEL error
     // spans several lines, and grep returns the first line of each row.
     untilAssert(
         () -> {

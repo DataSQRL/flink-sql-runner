@@ -63,6 +63,28 @@ class CelCheckTest {
     assertThat(function.eval(policy, READING_VARIABLES)).contains(expectedError);
   }
 
+  @ParameterizedTest(name = "{0}: {1}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          STRING              | temp > 80 ? "too hot" : "ok"               |
+          MAP<STRING, STRING> | {"msg": "too hot", "status": status}       |
+          BOOLEAN             | temp > 80                                  |
+          STRING              | temp > 80                                  | expected type 'string' but found 'bool'
+          ARRAY<INT>          | [temp, 1].size() > 1                       | expected type 'list(wrapper(int))' but found 'bool'
+          """)
+  void givenOutputType_whenChecked_thenResultIsNullOrTheResultTypeError(
+      String outputType, String policy, String expectedError) {
+    var checkResult = function.eval(policy, READING_VARIABLES, outputType);
+
+    if (expectedError == null) {
+      assertThat(checkResult).isNull();
+    } else {
+      assertThat(checkResult).contains(expectedError);
+    }
+  }
+
   /** A ROW variable is a struct, so cel_check rejects a wrong field name before it is in force. */
   @Test
   void givenPolicyReadingAnUnknownRowField_whenChecked_thenResultIsTheCompileError() {
@@ -149,6 +171,19 @@ class CelCheckTest {
   }
 
   @Test
+  void givenLiteralOutputType_whenPlanned_thenResultIsANullableString() {
+    var tEnv = plannerWithPolicies();
+
+    var schema =
+        tEnv.sqlQuery(
+                "SELECT cel_check(policy, '" + READING_VARIABLES + "', 'STRING') AS error FROM p")
+            .getResolvedSchema();
+
+    assertThat(schema.getColumn("error").orElseThrow().getDataType().toString())
+        .isEqualTo("STRING");
+  }
+
+  @Test
   void givenOneArgument_whenPlanned_thenResultIsANullableStringWithoutTypeCheck() {
     var tEnv = plannerWithPolicies();
 
@@ -168,6 +203,10 @@ class CelCheckTest {
           null literal        | cel_check(policy, NULL)             | the second argument must be a string literal with the ROW type
           invalid type        | cel_check(policy, 'ROW<temp INTT>') | 'ROW<temp INTT>' is not a valid Flink type
           not a row           | cel_check(policy, 'INT')            | 'INT' must be a ROW type that lists the policy variables
+          output column       | cel_check(policy, 'ROW<temp INT>', policy)       | the third argument must be a string literal with the output type
+          output null         | cel_check(policy, 'ROW<temp INT>', NULL)         | the third argument must be a string literal with the output type
+          output invalid      | cel_check(policy, 'ROW<temp INT>', 'STRNG')      | 'STRNG' is not a valid Flink type
+          output a row        | cel_check(policy, 'ROW<temp INT>', 'ROW<a INT>') | a policy cannot return the type ROW<`a` INT>
           """)
   void givenInvalidVariablesArgument_whenPlanned_thenValidationFails(
       String name, String call, String expectedMessage) {

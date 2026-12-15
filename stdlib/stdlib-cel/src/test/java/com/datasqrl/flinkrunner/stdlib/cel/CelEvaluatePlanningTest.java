@@ -91,10 +91,10 @@ class CelEvaluatePlanningTest {
             "code",
             "event_time",
             "policy",
-            "cel_matched",
+            "cel_output",
             "cel_error",
             "rowtime");
-    assertThat(schema.getColumn("cel_matched").orElseThrow().getDataType().toString())
+    assertThat(schema.getColumn("cel_output").orElseThrow().getDataType().toString())
         .isEqualTo("BOOLEAN");
     assertThat(schema.getColumn("cel_error").orElseThrow().getDataType().toString())
         .isEqualTo("STRING");
@@ -103,12 +103,46 @@ class CelEvaluatePlanningTest {
         .isTrue();
   }
 
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          STRING              | STRING
+          MAP<STRING, STRING> | MAP<STRING, STRING>
+          INT NOT NULL        | INT
+          """)
+  void givenOutputType_whenPlanned_thenOutputColumnHasThatType(
+      String outputType, String expectedColumnType) {
+    var schema =
+        schema(
+            "input => TABLE readings_without_time, policy => DESCRIPTOR(policy), output_type => '"
+                + outputType
+                + "'");
+
+    assertThat(schema.getColumn("cel_output").orElseThrow().getDataType().toString())
+        .isEqualTo(expectedColumnType);
+  }
+
+  @Test
+  void givenOutputTypeThatIsNotALiteral_whenPlanned_thenValidationFails() {
+    assertThatThrownBy(
+            () ->
+                schema(
+                    "input => TABLE readings_without_time, policy => DESCRIPTOR(policy),"
+                        + " output_type => CAST(CURRENT_TIMESTAMP AS STRING)"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains("`output_type`: the output type must be a string literal"));
+  }
+
   @Test
   void givenInputWithoutEventTime_whenPlanned_thenNoOnTimeIsNeeded() {
     var schema = schema("input => TABLE readings_without_time, policy => DESCRIPTOR(policy)");
 
     assertThat(schema.getColumnNames())
-        .endsWith("cel_matched", "cel_error")
+        .endsWith("cel_output", "cel_error")
         .doesNotContain("rowtime");
   }
 
@@ -121,9 +155,9 @@ class CelEvaluatePlanningTest {
         SELECT device, temp, CAST(opens_at AS TIME(0)) AS closes_at, 'temp > 80' AS policy
         FROM readings_without_time_columns""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated (cel_matched BOOLEAN, cel_error STRING) WITH ('connector' = 'blackhole')");
+        "CREATE TABLE evaluated (cel_output BOOLEAN, cel_error STRING) WITH ('connector' = 'blackhole')");
     var insert =
-        "INSERT INTO evaluated SELECT cel_matched, cel_error FROM cel_evaluate("
+        "INSERT INTO evaluated SELECT cel_output, cel_error FROM cel_evaluate("
             + "input => TABLE readings_with_closing_time, policy => DESCRIPTOR(policy))";
 
     try (var logs = LogCapture.of(cel_evaluate.class)) {
@@ -147,10 +181,10 @@ class CelEvaluatePlanningTest {
         SELECT device, temp AS `max-temp`, 'temp > 80' AS policy
         FROM readings_without_time_columns""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated_hyphen (cel_matched BOOLEAN, cel_error STRING)"
+        "CREATE TABLE evaluated_hyphen (cel_output BOOLEAN, cel_error STRING)"
             + " WITH ('connector' = 'blackhole')");
     var insert =
-        "INSERT INTO evaluated_hyphen SELECT cel_matched, cel_error FROM cel_evaluate("
+        "INSERT INTO evaluated_hyphen SELECT cel_output, cel_error FROM cel_evaluate("
             + "input => TABLE readings_with_hyphen_name, policy => DESCRIPTOR(policy))";
 
     try (var logs = LogCapture.of(cel_evaluate.class)) {
@@ -185,6 +219,8 @@ class CelEvaluatePlanningTest {
           two columns       | policy => DESCRIPTOR(policy, status) | `policy => DESCRIPTOR(policy, status)`: exactly one policy column is required, but 2 were given
           not a string      | policy => DESCRIPTOR(code)         | `policy => DESCRIPTOR(code)`: column 'code' must hold the CEL policy as a STRING, but its type is INT
           on_time omitted   | policy => DESCRIPTOR(policy)       | the input has the event-time attribute 'event_time', so `on_time => DESCRIPTOR(event_time)` must be supplied
+          output not valid  | policy => DESCRIPTOR(policy), output_type => 'STRNG'      | `output_type`: 'STRNG' is not a valid Flink type
+          output a row      | policy => DESCRIPTOR(policy), output_type => 'ROW<a INT>' | `output_type`: a policy cannot return the type ROW<`a` INT>
           """)
   void givenInvalidCall_whenPlanned_thenValidationFails(
       String name, String arguments, String expectedMessage) {
@@ -200,13 +236,13 @@ class CelEvaluatePlanningTest {
   void givenInputWithAnAppendedColumnName_whenPlanned_thenValidationFails() {
     tEnv.executeSql(
         "CREATE TEMPORARY VIEW clashing AS "
-            + "SELECT device, 'temp > 80' AS policy, TRUE AS cel_matched FROM readings_without_time");
+            + "SELECT device, 'temp > 80' AS policy, TRUE AS cel_output FROM readings_without_time");
 
     assertThatThrownBy(() -> schema("input => TABLE clashing, policy => DESCRIPTOR(policy)"))
         .satisfies(
             error ->
                 assertThat(stackTrace(error))
-                    .contains("the input already contains the column(s) [cel_matched]"));
+                    .contains("the input already contains the column(s) [cel_output]"));
   }
 
   @Test

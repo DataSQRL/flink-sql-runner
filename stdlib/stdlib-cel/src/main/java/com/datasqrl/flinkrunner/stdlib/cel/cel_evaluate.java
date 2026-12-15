@@ -45,19 +45,24 @@ import org.apache.flink.types.Row;
  * <pre>{@code
  * SELECT * FROM cel_evaluate(
  *   input   => TABLE readings_with_policy,
- *   policy  => DESCRIPTOR(policy),
- *   on_time => DESCRIPTOR(event_time))
+ *   input       => TABLE readings_with_policy,
+ *   policy      => DESCRIPTOR(policy),
+ *   output_type => 'STRING',
+ *   on_time     => DESCRIPTOR(event_time))
  * }</pre>
  *
- * <p>The policy column holds a CEL expression that returns a boolean, for example {@code temp > 80
- * && status == "ACTIVE"}. Every other input column is a CEL variable of the same name, typed from
- * its Flink type during planning (see {@link CelTypeMapping}). The output is the input columns,
- * followed by {@code cel_matched BOOLEAN} and {@code cel_error STRING}:
+ * <p>The policy column holds a CEL expression, for example {@code temp > 80 && status == "ACTIVE"}
+ * or {@code temp > 80 ? "too hot" : "ok"}. Every other input column is a CEL variable of the same
+ * name, typed from its Flink type during planning (see {@link CelTypeMapping}).
+ *
+ * <p>The optional {@code output_type} argument is a string literal with the Flink type of the
+ * policy result, for example {@code 'STRING'} or {@code 'MAP<STRING, STRING>'}. The default is
+ * {@code 'BOOLEAN'}. A policy whose result has another type fails to compile. The output is the
+ * input columns, followed by {@code cel_output} of the output type and {@code cel_error STRING}:
  *
  * <ul>
- *   <li>The policy returns a boolean: {@code cel_matched} is that boolean, {@code cel_error} is
- *       NULL.
- *   <li>The policy fails to compile or to evaluate: {@code cel_matched} is NULL, {@code cel_error}
+ *   <li>The policy returns a value: {@code cel_output} is that value, {@code cel_error} is NULL.
+ *   <li>The policy fails to compile or to evaluate: {@code cel_output} is NULL, {@code cel_error}
  *       holds the reason. The job continues.
  *   <li>The policy is NULL: both columns are NULL.
  * </ul>
@@ -103,7 +108,8 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
         .staticArguments(
             StaticArgument.table(
                 "input", Row.class, false, EnumSet.of(ROW_SEMANTIC_TABLE, PASS_COLUMNS_THROUGH)),
-            StaticArgument.scalar("policy", DataTypes.DESCRIPTOR(), false))
+            StaticArgument.scalar("policy", DataTypes.DESCRIPTOR(), false),
+            StaticArgument.scalar("output_type", DataTypes.STRING(), true))
         .outputTypeStrategy(
             callContext -> {
               var callPlan = CelEvaluatePlan.fromCallContext(callContext);
@@ -163,18 +169,19 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
       throw new IllegalStateException("cel_evaluate has not been specialized by the planner.");
     }
     policyEvaluator =
-        new PolicyEvaluator(plan.getPolicyVariables(), plan.getUnsupportedColumnTypes());
+        new PolicyEvaluator(
+            plan.getPolicyVariables(), plan.getUnsupportedColumnTypes(), plan.getOutputType());
   }
 
-  /** Evaluates one row. The descriptor argument was already captured in the plan. */
-  public void eval(Row input, ColumnList policy) {
+  /** Evaluates one row. The policy and output type arguments were already captured in the plan. */
+  public void eval(Row input, ColumnList policy, String outputType) {
     collect(evaluate(input));
   }
 
   Row evaluate(Row input) {
     var policyText = (String) input.getField(plan.getPolicyColumnIndex());
     var policyResult = policyEvaluator.evaluate(policyText, input);
-    return Row.of(policyResult.matched(), policyResult.error());
+    return Row.of(policyResult.output(), policyResult.error());
   }
 
   private void writeObject(ObjectOutputStream out) throws IOException {
