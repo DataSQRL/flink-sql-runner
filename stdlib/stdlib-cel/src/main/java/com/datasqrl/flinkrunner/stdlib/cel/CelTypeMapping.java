@@ -43,11 +43,16 @@ import java.util.Optional;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.ArrayType;
+import org.apache.flink.table.types.logical.DayTimeIntervalType;
 import org.apache.flink.table.types.logical.DecimalType;
+import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.MapType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.TimestampType;
 import org.apache.flink.table.types.logical.UnresolvedUserDefinedType;
+import org.apache.flink.table.types.logical.VarBinaryType;
+import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeParser;
 import org.apache.flink.types.Row;
 
@@ -86,8 +91,9 @@ import org.apache.flink.types.Row;
  * <p>The mapping also works in the other direction, for the result of a policy: {@link
  * #outputCelType} gives the CEL type that a policy must return for an output type, and {@link
  * #flinkValue} converts the CEL result to the external Flink value. An output type can be any type
- * in the table, except ROW and DATE, also inside an ARRAY or MAP. A policy cannot build a ROW
- * struct, and a CEL timestamp is not a date.
+ * in the table, except ROW, DATE and a type with a length limit, also inside an ARRAY or MAP. A
+ * policy cannot build a ROW struct, a CEL timestamp is not a date, and a CEL string or bytes value
+ * has no length limit.
  */
 final class CelTypeMapping {
 
@@ -218,7 +224,35 @@ final class CelTypeMapping {
       case ROW, DATE -> false;
       default ->
           nonNullCelType(outputType).isPresent()
+              && !hasLengthLimit(outputType)
               && outputType.getChildren().stream().allMatch(CelTypeMapping::isSupportedOutputType);
+    };
+  }
+
+  /**
+   * Returns the first type with a length limit, at any depth: {@code CHAR(n)}, {@code BINARY(n)},
+   * or a {@code VARCHAR(n)} or {@code VARBINARY(n)} shorter than {@code STRING} or {@code BYTES}. A
+   * CEL string or bytes value has no length limit, so such a type cannot hold every result.
+   */
+  static Optional<LogicalType> findLengthLimitedType(LogicalType type) {
+    if (hasLengthLimit(type)) {
+      return Optional.of(type);
+    }
+    for (var childType : type.getChildren()) {
+      var lengthLimitedChildType = findLengthLimitedType(childType);
+      if (lengthLimitedChildType.isPresent()) {
+        return lengthLimitedChildType;
+      }
+    }
+    return Optional.empty();
+  }
+
+  private static boolean hasLengthLimit(LogicalType type) {
+    return switch (type.getTypeRoot()) {
+      case CHAR, BINARY -> true;
+      case VARCHAR -> ((VarCharType) type).getLength() < VarCharType.MAX_LENGTH;
+      case VARBINARY -> ((VarBinaryType) type).getLength() < VarBinaryType.MAX_LENGTH;
+      default -> false;
     };
   }
 
@@ -293,18 +327,24 @@ final class CelTypeMapping {
       case INTEGER ->
           (int) integerInRange(celValue, Integer.MIN_VALUE, Integer.MAX_VALUE, outputType);
       case BIGINT -> celResult(celValue, Long.class, outputType);
-      case FLOAT -> celResult(celValue, Double.class, outputType).floatValue();
+      case FLOAT -> floatInRange(celResult(celValue, Double.class, outputType), outputType);
       case DOUBLE -> celResult(celValue, Double.class, outputType);
       case DECIMAL -> decimal(celResult(celValue, Double.class, outputType), outputType);
       case BINARY, VARBINARY -> celResult(celValue, ByteString.class, outputType).toByteArray();
       case TIMESTAMP_WITHOUT_TIME_ZONE ->
           LocalDateTime.ofInstant(
-              instant(celResult(celValue, Timestamp.class, outputType)), ZoneOffset.UTC);
+              instant(
+                  celResult(celValue, Timestamp.class, outputType),
+                  ((TimestampType) outputType).getPrecision()),
+              ZoneOffset.UTC);
       case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-          instant(celResult(celValue, Timestamp.class, outputType));
+          instant(
+              celResult(celValue, Timestamp.class, outputType),
+              ((LocalZonedTimestampType) outputType).getPrecision());
       case INTERVAL_DAY_TIME -> {
         var celDuration = celResult(celValue, Duration.class, outputType);
-        yield java.time.Duration.ofSeconds(celDuration.getSeconds(), celDuration.getNanos());
+        yield javaDuration(
+            celDuration, ((DayTimeIntervalType) outputType).getFractionalPrecision());
       }
       case ARRAY -> flinkArray(celResult(celValue, List.class, outputType), outputDataType);
       case MAP -> flinkMap(celResult(celValue, Map.class, outputType), outputDataType);
@@ -346,8 +386,49 @@ final class CelTypeMapping {
     return decimal;
   }
 
-  private static Instant instant(Timestamp celTimestamp) {
-    return Instant.ofEpochSecond(celTimestamp.getSeconds(), celTimestamp.getNanos());
+  /**
+   * A CEL double has a larger range than a FLOAT. A finite double that does not fit gives an error,
+   * not an infinite FLOAT.
+   */
+  private static float floatInRange(double celDouble, LogicalType outputType) {
+    var flinkFloat = (float) celDouble;
+    if (Float.isInfinite(flinkFloat) && Double.isFinite(celDouble)) {
+      throw new IllegalArgumentException(
+          "The policy returned %s, which is out of range for the output type %s."
+              .formatted(celDouble, outputType.asSummaryString()));
+    }
+    return flinkFloat;
+  }
+
+  /**
+   * A CEL timestamp has nanoseconds. Cuts them to the precision of the output type, as a Flink
+   * {@code CAST} does: {@code TIMESTAMP(3)} keeps milliseconds.
+   */
+  private static Instant instant(Timestamp celTimestamp, int precision) {
+    return Instant.ofEpochSecond(
+        celTimestamp.getSeconds(), truncatedNanos(celTimestamp.getNanos(), precision));
+  }
+
+  /**
+   * Cuts the fraction of a second to the precision of the output type, toward zero: with precision
+   * 0, -1.5 s becomes -1 s. The sign of the CEL seconds and nanos can differ, see {@link
+   * #duration}, so the cut uses the absolute value.
+   */
+  private static java.time.Duration javaDuration(Duration celDuration, int fractionalPrecision) {
+    var javaDuration =
+        java.time.Duration.ofSeconds(celDuration.getSeconds(), celDuration.getNanos());
+    var absoluteDuration = javaDuration.abs();
+    var truncatedDuration =
+        java.time.Duration.ofSeconds(
+            absoluteDuration.getSeconds(),
+            truncatedNanos(absoluteDuration.getNano(), fractionalPrecision));
+    return javaDuration.isNegative() ? truncatedDuration.negated() : truncatedDuration;
+  }
+
+  /** Cuts positive nanoseconds to a number of fractional digits, from 0 to 9. */
+  private static long truncatedNanos(long nanos, int precision) {
+    var unit = (long) Math.pow(10, 9 - precision);
+    return nanos / unit * unit;
   }
 
   /** The array has the conversion class of the element type, for example {@code String[]}. */

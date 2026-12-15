@@ -144,6 +144,15 @@ public class CelEvaluatePlan implements Serializable {
    */
   static LogicalType parseOutputType(String outputTypeText, String errorPrefix) {
     var outputType = CelTypeMapping.parseFlinkType(outputTypeText, errorPrefix);
+    var lengthLimitedType = CelTypeMapping.findLengthLimitedType(outputType);
+    if (lengthLimitedType.isPresent()) {
+      throw new ValidationException(
+          "%s: a policy cannot return the type %s, because %s has a length limit. Use STRING or BYTES, and cast the column in SQL after cel_evaluate."
+              .formatted(
+                  errorPrefix,
+                  outputType.asSummaryString(),
+                  lengthLimitedType.get().asSummaryString()));
+    }
     if (CelTypeMapping.outputCelType(outputType).isEmpty()) {
       throw new ValidationException(
           "%s: a policy cannot return the type %s. Use a type that CEL can hold, other than ROW and DATE, for example STRING or MAP<STRING, STRING>."

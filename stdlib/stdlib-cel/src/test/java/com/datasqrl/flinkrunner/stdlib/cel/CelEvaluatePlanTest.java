@@ -183,6 +183,8 @@ class CelEvaluatePlanTest {
           ARRAY<INT NOT NULL>            | ARRAY<INT NOT NULL>
           MAP<STRING, ARRAY<DOUBLE>>     | MAP<STRING, ARRAY<DOUBLE>>
           TIMESTAMP_LTZ(3)               | TIMESTAMP_LTZ(3)
+          BYTES                          | BYTES
+          ARRAY<STRING>                  | ARRAY<STRING>
           """)
   void givenSupportedOutputType_whenParsed_thenTheColumnTypeIsNullable(
       String outputType, String expectedColumnType) {
@@ -202,6 +204,11 @@ class CelEvaluatePlanTest {
           MAP<DOUBLE, STRING>  | a policy cannot return the type MAP<DOUBLE, STRING>
           TIME                 | a policy cannot return the type TIME(0)
           STRNG                | 'STRNG' is not a valid Flink type
+          VARCHAR(5)           | a policy cannot return the type VARCHAR(5), because VARCHAR(5) has a length limit. Use STRING or BYTES
+          CHAR(3)              | because CHAR(3) has a length limit
+          BINARY(2)            | because BINARY(2) has a length limit
+          VARBINARY(10)        | because VARBINARY(10) has a length limit
+          ARRAY<VARCHAR(5)>    | a policy cannot return the type ARRAY<VARCHAR(5)>, because VARCHAR(5) has a length limit
           """)
   void givenUnsupportedOutputType_whenParsed_thenValidationFails(
       String outputType, String expectedMessage) {

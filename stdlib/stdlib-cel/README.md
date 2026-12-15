@@ -45,9 +45,10 @@ SELECT device, cel_output AS message, cel_error
 
 - The `cel_output` column has the output type, and it is always nullable.
 - The output type can be any type in the table above, except `ROW` and `DATE`, also inside an `ARRAY` or `MAP`. A policy cannot build a `ROW` struct, so use a `MAP` for a result with several fields.
+- A type with a length limit, such as `VARCHAR(5)`, `CHAR(3)` or `BINARY(2)`, fails during planning, because a CEL string has no length limit. Use `STRING` or `BYTES`, and cast the column in SQL after `cel_evaluate`.
 - A policy whose result has another type fails to compile, so `cel_check` rejects it.
 - The compiler cannot check every result, for example the result of a `dyn` column or a list with mixed types such as `[temp, "x"]`. Such a result fails when it is evaluated, with an error such as `The policy returned String, but the output type is INT.`
-- An integer result that does not fit an `INT`, `SMALLINT` or `TINYINT` output fails when it is evaluated. A `DECIMAL` output rounds the CEL double to the scale, and fails if the value does not fit the precision.
+- An integer result that does not fit an `INT`, `SMALLINT` or `TINYINT` output fails when it is evaluated, and so does a double that does not fit a `FLOAT`. A timestamp or interval result is cut to the precision of the type, as a Flink `CAST` does: `TIMESTAMP(3)` keeps milliseconds. A `DECIMAL` output rounds the CEL double to the scale, and fails if the value does not fit the precision.
 - A policy cannot return `null`. The compiler rejects a `null` result, and also `temp > 80 ? "too hot" : null`. A null that comes from a column at runtime, such as `tags[0]` for `tags = [NULL]`, gives the error `The policy returned null, but the output type is STRING.` Return an empty value, such as `""` or `{}`, for "no result". A null inside an `ARRAY` or `MAP` result is valid.
 
 ## Policy variables

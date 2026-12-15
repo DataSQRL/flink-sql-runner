@@ -338,6 +338,16 @@ class PolicyEvaluatorTest {
             "event_time + duration(\"1h\")",
             LocalDateTime.parse("2026-01-01T13:00:00")),
         Arguments.of("INTERVAL DAY TO SECOND(3)", "duration(\"-1.5s\")", Duration.ofMillis(-1500)),
+        Arguments.of("FLOAT", "amount * 2.0", 301.0f),
+        Arguments.of(
+            "TIMESTAMP(3)",
+            "timestamp(\"2026-01-01T00:00:00.123456789Z\")",
+            LocalDateTime.parse("2026-01-01T00:00:00.123")),
+        Arguments.of(
+            "TIMESTAMP_LTZ(0)",
+            "timestamp(\"2026-01-01T00:00:00.9Z\")",
+            Instant.parse("2026-01-01T00:00:00Z")),
+        Arguments.of("INTERVAL DAY TO SECOND(0)", "duration(\"-1.5s\")", Duration.ofSeconds(-1)),
         Arguments.of("ARRAY<STRING>", "tags.filter(tag, tag != \"eu\")", new String[] {"lab"}),
         Arguments.of("ARRAY<INT>", "[temp, 1]", new Integer[] {90, 1}),
         Arguments.of(
@@ -366,6 +376,7 @@ class PolicyEvaluatorTest {
           STRING              | null                             | expected type 'string' but found 'null'
           MAP<STRING, STRING> | {"msg": temp}                    | expected type 'map(string, wrapper(string))' but found 'map(string, wrapper(int))'
           INT                 | temp * 100000000                 | The policy returned 9000000000, which is out of range for the output type INT.
+          FLOAT               | 1e300                            | The policy returned 1.0E300, which is out of range for the output type FLOAT.
           ARRAY<INT>          | [temp, "x"]                      | The policy returned String, but the output type is INT.
           STRING              | tags[0] == "lab" ? tags : "none" | The policy returned ArrayList, but the output type is STRING.
           """)
