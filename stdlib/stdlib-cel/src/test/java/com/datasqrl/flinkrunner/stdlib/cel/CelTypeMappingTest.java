@@ -258,10 +258,16 @@ class CelTypeMappingTest {
                 Map.of(7, "seven"),
                 notNull(DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.STRING()))))
         .isEqualTo(Map.of(7L, "seven"));
-    assertThat(
+    var rowValue =
+        (RowValue)
             CelTypeMapping.celValue(
-                Row.of("Berlin", 10115, null, new String[] {"capital"}), notNull(rowType)))
-        .as("a ROW becomes a map by field name, without the TIME field that CEL cannot hold")
-        .isEqualTo(Map.of("city", "Berlin", "zip", 10115L, "tags", List.of("capital")));
+                Row.of("Berlin", null, null, new String[] {"capital"}), notNull(rowType));
+    var expectedFields = new java.util.HashMap<String, Object>();
+    expectedFields.put("city", "Berlin");
+    expectedFields.put("zip", null);
+    expectedFields.put("tags", List.of("capital"));
+    assertThat(rowValue.celFields())
+        .as("a ROW becomes a struct by field name, without the TIME field that CEL cannot hold")
+        .isEqualTo(expectedFields);
   }
 }

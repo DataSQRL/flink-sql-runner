@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.ArrayType;
@@ -81,10 +82,11 @@ import org.apache.flink.types.Row;
  * a nullable ROW keeps its struct type.
  *
  * <p>A ROW struct is named after its Flink type, for example {@code ROW<`city` STRING>}, and a
- * policy reads its fields with {@code address.city}. A ROW with a field name that is not a CEL
- * identifier becomes {@code map(string, dyn)}, because a policy can read such a field only by key:
- * {@code address["my-field"]}. Other Flink types, such as TIME, INTERVAL YEAR TO MONTH and RAW,
- * have no CEL type: {@link #celType} returns empty for them.
+ * policy reads its fields with {@code address.city}. Its value is a {@link RowValue}, so {@code
+ * has(address.city)} is false for a NULL field, as for a protobuf message. A ROW with a field name
+ * that is not a CEL identifier becomes {@code map(string, dyn)}, because a policy can read such a
+ * field only by key: {@code address["my-field"]}. Other Flink types, such as TIME, INTERVAL YEAR TO
+ * MONTH and RAW, have no CEL type: {@link #celType} returns empty for them.
  *
  * <p>The values are the external Flink values of a {@link Row}. A NULL becomes the CEL null value.
  *
@@ -98,6 +100,12 @@ import org.apache.flink.types.Row;
 final class CelTypeMapping {
 
   private CelTypeMapping() {}
+
+  /**
+   * The CEL type of each ROW type, so that the type of a ROW value is not built again for each row.
+   * The keys are the ROW types of the plans in this JVM, so the cache stays small.
+   */
+  private static final Map<RowType, CelType> ROW_CEL_TYPES = new ConcurrentHashMap<>();
 
   /** Returns the CEL type of a Flink type, or empty if CEL cannot represent it. */
   static Optional<CelType> celType(LogicalType flinkType) {
@@ -173,6 +181,17 @@ final class CelTypeMapping {
    * compiles.
    */
   private static CelType rowCelType(RowType rowType) {
+    // Not computeIfAbsent: a nested ROW adds its own entry while this one is computed.
+    var cachedRowCelType = ROW_CEL_TYPES.get(rowType);
+    if (cachedRowCelType != null) {
+      return cachedRowCelType;
+    }
+    var newRowCelType = newRowCelType(rowType);
+    ROW_CEL_TYPES.putIfAbsent(rowType, newRowCelType);
+    return newRowCelType;
+  }
+
+  private static CelType newRowCelType(RowType rowType) {
     var fieldCelTypes = new LinkedHashMap<String, CelType>();
     for (var field : rowType.getFields()) {
       if (!PolicyEvaluator.isCelIdentifier(field.getName())) {
@@ -357,10 +376,36 @@ final class CelTypeMapping {
   private static <T> T celResult(Object celValue, Class<T> celClass, LogicalType outputType) {
     if (!celClass.isInstance(celValue)) {
       throw new IllegalArgumentException(
-          "The policy returned %s, but the output type is %s."
-              .formatted(celValue.getClass().getSimpleName(), outputType.asSummaryString()));
+          "The policy returned a %s, but the output type is %s."
+              .formatted(celTypeName(celValue), outputType.asSummaryString()));
     }
     return celClass.cast(celValue);
+  }
+
+  /** The CEL type names of the Java classes of the runtime values. */
+  private static final Map<Class<?>, String> CEL_TYPE_NAMES =
+      Map.of(
+          Boolean.class, "bool",
+          String.class, "string",
+          Long.class, "int",
+          Double.class, "double",
+          ByteString.class, "bytes",
+          Timestamp.class, "timestamp",
+          Duration.class, "duration",
+          List.class, "list",
+          Map.class, "map");
+
+  /** The CEL name of the type of a runtime value, for an error message. */
+  private static String celTypeName(Object celValue) {
+    if (celValue instanceof RowValue rowValue) {
+      return "struct " + rowValue.celType().name();
+    }
+    for (var celTypeName : CEL_TYPE_NAMES.entrySet()) {
+      if (celTypeName.getKey().isInstance(celValue)) {
+        return celTypeName.getValue();
+      }
+    }
+    return celValue.getClass().getSimpleName();
   }
 
   private static long integerInRange(
@@ -523,18 +568,23 @@ final class CelTypeMapping {
   }
 
   /**
-   * A ROW becomes a map from field name to field value. Fields that CEL cannot hold are left out.
+   * A ROW becomes a {@link RowValue} struct, so that {@code has()} is false for a NULL field. A ROW
+   * with a field name that is not a CEL identifier has the type {@code map(string, dyn)}, so it
+   * becomes a map from field name to field value. Fields that CEL cannot hold are left out.
    */
-  private static Map<String, Object> celRow(Row flinkRow, RowType rowType) {
+  private static Object celRow(Row flinkRow, RowType rowType) {
+    var rowCelType = rowCelType(rowType);
+    var isStruct = rowCelType instanceof StructType;
     var celFields = new LinkedHashMap<String, Object>();
     for (var fieldIndex = 0; fieldIndex < rowType.getFieldCount(); fieldIndex++) {
       var fieldType = rowType.getTypeAt(fieldIndex);
       if (celType(fieldType).isPresent()) {
+        var flinkField = flinkRow.getField(fieldIndex);
         celFields.put(
             rowType.getFieldNames().get(fieldIndex),
-            celValue(flinkRow.getField(fieldIndex), fieldType));
+            isStruct && flinkField == null ? null : celValue(flinkField, fieldType));
       }
     }
-    return celFields;
+    return isStruct ? new RowValue(rowCelType, celFields) : celFields;
   }
 }

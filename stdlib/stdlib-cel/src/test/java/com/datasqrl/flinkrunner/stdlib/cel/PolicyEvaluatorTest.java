@@ -187,7 +187,7 @@ class PolicyEvaluatorTest {
 
     assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error())
-        .isEqualTo("The policy returned String, but the output type is BOOLEAN.");
+        .isEqualTo("The policy returned a string, but the output type is BOOLEAN.");
   }
 
   /** A ROW column is a struct, so CEL checks its fields when the policy compiles. */
@@ -377,8 +377,8 @@ class PolicyEvaluatorTest {
           MAP<STRING, STRING> | {"msg": temp}                    | expected type 'map(string, wrapper(string))' but found 'map(string, wrapper(int))'
           INT                 | temp * 100000000                 | The policy returned 9000000000, which is out of range for the output type INT.
           FLOAT               | 1e300                            | The policy returned 1.0E300, which is out of range for the output type FLOAT.
-          ARRAY<INT>          | [temp, "x"]                      | The policy returned String, but the output type is INT.
-          STRING              | tags[0] == "lab" ? tags : "none" | The policy returned ArrayList, but the output type is STRING.
+          ARRAY<INT>          | [temp, "x"]                      | The policy returned a string, but the output type is INT.
+          STRING              | tags[0] == "lab" ? tags : "none" | The policy returned a list, but the output type is STRING.
           """)
   void givenOutputType_whenPolicyReturnsAnotherType_thenErrorIsReported(
       String outputType, String policy, String expectedError) {
@@ -428,5 +428,100 @@ class PolicyEvaluatorTest {
 
     assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error()).startsWith("Internal error: java.lang.ClassCastException");
+  }
+
+  /**
+   * A ROW value is a struct, so {@code has()} is false for a NULL field, as for a protobuf message.
+   * A NULL field still reads as null, so {@code == null} works too.
+   */
+  @ParameterizedTest(name = "{0}: {1}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          Berlin  | has(address.city)                                  | true
+          Berlin  | has(address.city) && address.city.startsWith("B")  | true
+          NULL    | has(address.city)                                  | false
+          NULL    | has(address.city) && address.city.startsWith("B")  | false
+          NULL    | address.city == null                               | true
+          NULL    | address.city != null && address.city.startsWith("B") | false
+          """)
+  void givenRowField_whenPolicyTestsItWithHasOrNull_thenTheResultFollowsTheFieldValue(
+      String city, String policy, boolean expectedOutput) {
+    var reading = reading(90, "ACTIVE");
+    reading.setField(6, Row.of(city.equals("NULL") ? null : city));
+
+    assertThat(evaluate(policy, reading)).isEqualTo(PolicyResult.of(expectedOutput));
+  }
+
+  @Test
+  void givenArrayOfRowsWithANullField_whenPolicyUsesHas_thenTheNullFieldIsNotSet() {
+    var stops =
+        new PolicyVariable(
+            "stops",
+            0,
+            DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING())))
+                .notNull()
+                .getLogicalType());
+    var stopsEvaluator = new PolicyEvaluator(List.of(stops), Map.of(), BOOLEAN_OUTPUT);
+    var route = Row.of((Object) new Row[] {Row.of((Object) null), Row.of("Berlin")});
+
+    assertThat(stopsEvaluator.evaluate("stops.filter(stop, has(stop.city)).size() == 1", route))
+        .isEqualTo(PolicyResult.of(true));
+  }
+
+  /**
+   * {@code has()} on a ROW field is true when the field is not NULL. Unlike proto3, a zero, an
+   * empty string and an empty array count as set, because they are real values in SQL.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          has(item.zip)                                | true
+          has(item.name)                               | true
+          has(item.tags)                               | true
+          has(item.detail)                             | false
+          has(item.detail) && has(item.detail.a)       | false
+          item.detail == null                          | true
+          """)
+  void givenRowWithZeroEmptyAndNullFields_whenPolicyUsesHas_thenOnlyNullIsNotSet(
+      String policy, boolean expectedOutput) {
+    var item =
+        new PolicyVariable(
+            "item",
+            0,
+            DataTypes.ROW(
+                    DataTypes.FIELD("zip", DataTypes.INT().notNull()),
+                    DataTypes.FIELD("name", DataTypes.STRING()),
+                    DataTypes.FIELD("tags", DataTypes.ARRAY(DataTypes.STRING())),
+                    DataTypes.FIELD("detail", DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()))))
+                .notNull()
+                .getLogicalType());
+    var itemEvaluator = new PolicyEvaluator(List.of(item), Map.of(), BOOLEAN_OUTPUT);
+    var itemWithZeroEmptyAndNullFields = Row.of(Row.of(0, "", new String[0], null));
+
+    assertThat(itemEvaluator.evaluate(policy, itemWithZeroEmptyAndNullFields))
+        .isEqualTo(PolicyResult.of(expectedOutput));
+  }
+
+  /** A NULL ROW field has no fields, so reading a field of it is an error, as for a null value. */
+  @Test
+  void givenNullNestedRow_whenPolicyReadsItsFieldWithoutAGuard_thenErrorIsReported() {
+    var item =
+        new PolicyVariable(
+            "item",
+            0,
+            DataTypes.ROW(
+                    DataTypes.FIELD("detail", DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()))))
+                .notNull()
+                .getLogicalType());
+    var itemEvaluator = new PolicyEvaluator(List.of(item), Map.of(), BOOLEAN_OUTPUT);
+
+    var policyResult = itemEvaluator.evaluate("has(item.detail.a)", Row.of(Row.of((Object) null)));
+
+    assertThat(policyResult.output()).isNull();
+    assertThat(policyResult.error()).contains("Error resolving field 'a'");
   }
 }

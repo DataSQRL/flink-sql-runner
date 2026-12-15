@@ -69,11 +69,13 @@ final class PolicyEvaluator {
   /**
    * Lets an int column and a double literal, or the reverse, compare with each other. Without it,
    * {@code amount >= 100} fails for a DOUBLE column, because {@code 100} is a CEL int. Also limits
-   * the macro iterations to {@link #MAX_COMPREHENSION_ITERATIONS}.
+   * the macro iterations to {@link #MAX_COMPREHENSION_ITERATIONS}, and lets the runtime read a ROW
+   * value as a struct, see {@link RowValue}.
    */
   private static final CelOptions CEL_OPTIONS =
       CelOptions.current()
           .enableHeterogeneousNumericComparisons(true)
+          .enableCelValue(true)
           .comprehensionMaxIterations(MAX_COMPREHENSION_ITERATIONS)
           .build();
 
