@@ -179,6 +179,7 @@ public class AbstractITSupport {
     await()
         .atMost(60, SECONDS)
         .pollInterval(500, MILLISECONDS)
+        .ignoreExceptions()
         .until(
             () ->
                 flinkClient.getJobIdsWithStatusesOverview().getJobs().stream()
