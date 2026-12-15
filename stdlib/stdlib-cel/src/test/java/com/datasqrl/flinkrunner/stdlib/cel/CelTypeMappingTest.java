@@ -25,6 +25,7 @@ import dev.cel.common.types.ListType;
 import dev.cel.common.types.MapType;
 import dev.cel.common.types.NullableType;
 import dev.cel.common.types.SimpleType;
+import dev.cel.common.types.StructType;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -77,7 +78,7 @@ class CelTypeMappingTest {
             DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT().notNull()),
             MapType.create(SimpleType.STRING, SimpleType.INT)),
         Arguments.of(
-            DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING())),
+            DataTypes.ROW(DataTypes.FIELD("my-city", DataTypes.STRING())),
             MapType.create(SimpleType.STRING, SimpleType.DYN)));
   }
 
@@ -98,15 +99,56 @@ class CelTypeMappingTest {
   }
 
   @Test
-  void givenNullableArrayMapOrRow_whenMapped_thenCelTypeIsDyn() {
+  void givenNullableArrayMapOrRowWithoutIdentifierFields_whenMapped_thenCelTypeIsDyn() {
     assertThat(CelTypeMapping.celType(nullable(DataTypes.ARRAY(DataTypes.STRING()))))
         .contains(SimpleType.DYN);
     assertThat(CelTypeMapping.celType(nullable(DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()))))
         .contains(SimpleType.DYN);
     assertThat(
             CelTypeMapping.celType(
-                nullable(DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING())))))
+                nullable(DataTypes.ROW(DataTypes.FIELD("my-city", DataTypes.STRING())))))
         .contains(SimpleType.DYN);
+  }
+
+  /** The struct of a ROW has the field types, and leaves out the fields without a CEL type. */
+  @Test
+  void givenRow_whenMapped_thenCelTypeIsAStructWithTypedFields() {
+    var addressType =
+        DataTypes.ROW(
+            DataTypes.FIELD("city", DataTypes.STRING()),
+            DataTypes.FIELD("floor", DataTypes.INT().notNull()),
+            DataTypes.FIELD("opens_at", DataTypes.TIME()));
+
+    for (var flinkType : List.of(notNull(addressType), nullable(addressType))) {
+      var celType = CelTypeMapping.celType(flinkType).orElseThrow();
+
+      assertThat(celType).isInstanceOf(StructType.class);
+      var structType = (StructType) celType;
+      assertThat(structType.name())
+          .isEqualTo("ROW<`city` STRING, `floor` INT NOT NULL, `opens_at` TIME(0)>");
+      assertThat(structType.fieldNames()).containsExactly("city", "floor");
+      assertThat(structType.findField("city").orElseThrow().type())
+          .isEqualTo(NullableType.create(SimpleType.STRING));
+      assertThat(structType.findField("floor").orElseThrow().type()).isEqualTo(SimpleType.INT);
+    }
+  }
+
+  @Test
+  void givenStructsInsideListsAndStructs_whenProvided_thenTheProviderFindsEachStruct() {
+    var stopType = DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING()));
+    var routeType =
+        notNull(
+            DataTypes.ROW(
+                DataTypes.FIELD("stops", DataTypes.ARRAY(stopType)),
+                DataTypes.FIELD("origin", stopType)));
+
+    var typeProvider =
+        CelTypeMapping.structTypeProvider(
+            List.of(CelTypeMapping.celType(routeType).orElseThrow(), SimpleType.INT));
+
+    assertThat(typeProvider.types()).hasSize(2);
+    assertThat(typeProvider.findType("ROW<`city` STRING>")).isPresent();
+    assertThat(typeProvider.findType(routeType.copy(true).asSummaryString())).isPresent();
   }
 
   @Test
@@ -184,6 +226,18 @@ class CelTypeMappingTest {
                 Duration.ofHours(2).plusMillis(500),
                 notNull(DataTypes.INTERVAL(DataTypes.DAY(), DataTypes.SECOND(3)))))
         .isEqualTo(twoHoursAndAHalfSecond);
+  }
+
+  @Test
+  void givenNegativeIntervalWithFractionalSecond_whenConverted_thenBothFieldsAreNegative() {
+    var minusOneAndAHalfSecond =
+        com.google.protobuf.Duration.newBuilder().setSeconds(-1L).setNanos(-500_000_000).build();
+
+    assertThat(
+            CelTypeMapping.celValue(
+                Duration.ofMillis(-1500),
+                notNull(DataTypes.INTERVAL(DataTypes.DAY(), DataTypes.SECOND(3)))))
+        .isEqualTo(minusOneAndAHalfSecond);
   }
 
   @Test

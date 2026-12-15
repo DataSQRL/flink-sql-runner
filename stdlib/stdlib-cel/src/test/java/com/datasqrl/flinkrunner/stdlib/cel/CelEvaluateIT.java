@@ -213,7 +213,7 @@ class CelEvaluateIT {
     var resultsByDevice =
         collect(
                 """
-                SELECT device, matched, error, rowtime = event_time AS keeps_event_time
+                SELECT device, cel_matched, cel_error, rowtime = event_time AS keeps_event_time
                 FROM cel_evaluate(
                   input   => TABLE readings_with_policy,
                   policy  => DESCRIPTOR(policy),
@@ -301,13 +301,13 @@ class CelEvaluateIT {
         CREATE TEMPORARY VIEW generated_readings_with_policy AS
         SELECT temp, status, 'temp >= 0 && temp <= 100' AS policy FROM generated_readings""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated (matched BOOLEAN, error STRING) WITH ('connector' = 'blackhole')");
+        "CREATE TABLE evaluated (cel_matched BOOLEAN, cel_error STRING) WITH ('connector' = 'blackhole')");
 
     var compiledPlan =
         tEnv.compilePlanSql(
                 """
                 INSERT INTO evaluated
-                SELECT matched, error FROM cel_evaluate(
+                SELECT cel_matched, cel_error FROM cel_evaluate(
                   input  => TABLE generated_readings_with_policy,
                   policy => DESCRIPTOR(policy))""")
             .asJsonString();
@@ -319,14 +319,14 @@ class CelEvaluateIT {
   private static void assertMatched(
       Map<String, Row> resultsByDevice, String device, boolean expectedMatched) {
     var result = resultsByDevice.get(device);
-    assertThat(result.getField(1)).as("matched of %s", device).isEqualTo(expectedMatched);
+    assertThat(result.getField(1)).as("cel_matched of %s", device).isEqualTo(expectedMatched);
     assertThat(result.getField(2)).as("error of %s", device).isNull();
   }
 
   private static void assertError(
       Map<String, Row> resultsByDevice, String device, String expectedError) {
     var result = resultsByDevice.get(device);
-    assertThat(result.getField(1)).as("matched of %s", device).isNull();
+    assertThat(result.getField(1)).as("cel_matched of %s", device).isNull();
     assertThat((String) result.getField(2)).as("error of %s", device).contains(expectedError);
   }
 }

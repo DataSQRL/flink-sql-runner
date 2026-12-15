@@ -26,8 +26,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.regex.Pattern;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -67,36 +65,8 @@ public class CelEvaluatePlan implements Serializable {
   /** Passed as the policy column index when every column is a policy variable. */
   static final int NO_POLICY_COLUMN = -1;
 
-  /** The form of a CEL identifier, the only form of name that a policy can read. */
-  private static final Pattern CEL_IDENTIFIER = Pattern.compile("[_a-zA-Z][_a-zA-Z0-9]*");
-
-  /** The literals and reserved words of CEL, which the CEL parser does not read as identifiers. */
-  static final Set<String> CEL_RESERVED_WORDS =
-      Set.of(
-          "true",
-          "false",
-          "null",
-          "in",
-          "as",
-          "break",
-          "const",
-          "continue",
-          "else",
-          "for",
-          "function",
-          "if",
-          "import",
-          "let",
-          "loop",
-          "package",
-          "namespace",
-          "return",
-          "var",
-          "void",
-          "while");
-
-  static final String MATCHED_COLUMN = "matched";
-  static final String ERROR_COLUMN = "error";
+  static final String MATCHED_COLUMN = "cel_matched";
+  static final String ERROR_COLUMN = "cel_error";
 
   /** The index of the input column that holds the CEL policy of each row. */
   private final int policyColumnIndex;
@@ -164,7 +134,7 @@ public class CelEvaluatePlan implements Serializable {
       var columnType = inputType.getTypeAt(columnIndex);
       var columnName = inputType.getFieldNames().get(columnIndex);
       if (columnIndex != policyColumnIndex
-          && isCelIdentifier(columnName)
+          && PolicyEvaluator.isCelIdentifier(columnName)
           && CelTypeMapping.celType(columnType).isPresent()) {
         policyVariables.add(new PolicyVariable(columnName, columnIndex, columnType));
       }
@@ -193,16 +163,11 @@ public class CelEvaluatePlan implements Serializable {
     var nonIdentifierColumnNames = new ArrayList<String>();
     for (var columnIndex = 0; columnIndex < inputType.getFieldCount(); columnIndex++) {
       var columnName = inputType.getFieldNames().get(columnIndex);
-      if (columnIndex != policyColumnIndex && !isCelIdentifier(columnName)) {
+      if (columnIndex != policyColumnIndex && !PolicyEvaluator.isCelIdentifier(columnName)) {
         nonIdentifierColumnNames.add(columnName);
       }
     }
     return List.copyOf(nonIdentifierColumnNames);
-  }
-
-  /** A CEL identifier starts with a letter or {@code _} and is not a reserved word of CEL. */
-  static boolean isCelIdentifier(String name) {
-    return CEL_IDENTIFIER.matcher(name).matches() && !CEL_RESERVED_WORDS.contains(name);
   }
 
   // ------------------------------------------------------------------------------------------

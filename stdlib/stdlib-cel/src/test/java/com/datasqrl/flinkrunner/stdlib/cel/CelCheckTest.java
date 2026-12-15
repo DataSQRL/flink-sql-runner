@@ -63,6 +63,16 @@ class CelCheckTest {
     assertThat(function.eval(policy, READING_VARIABLES)).contains(expectedError);
   }
 
+  /** A ROW variable is a struct, so cel_check rejects a wrong field name before it is in force. */
+  @Test
+  void givenPolicyReadingAnUnknownRowField_whenChecked_thenResultIsTheCompileError() {
+    var itemVariables = "ROW<item ROW<impact_amount DOUBLE, currency STRING>>";
+
+    assertThat(function.eval("item.impact_amount > 100.0", itemVariables)).isNull();
+    assertThat(function.eval("item.amount > 100.0", itemVariables))
+        .contains("undefined field 'amount'");
+  }
+
   @Test
   void givenPolicyReadingColumnWithoutCelType_whenChecked_thenErrorNamesTheColumnType() {
     assertThat(function.eval("opens_at == null", READING_VARIABLES))

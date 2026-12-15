@@ -16,8 +16,8 @@ SELECT * FROM (VALUES
 CREATE TABLE cel_results (
     device STRING,
     grammar_error STRING,
-    matched BOOLEAN,
-    error STRING,
+    cel_matched BOOLEAN,
+    cel_error STRING,
     policy_error STRING
 ) WITH (
     'connector' = 'print',
@@ -27,7 +27,7 @@ CREATE TABLE cel_results (
 INSERT INTO cel_results
 SELECT device,
        cel_check(policy),
-       matched,
-       error,
+       cel_matched,
+       cel_error,
        cel_check(policy, 'ROW<device STRING, temp INT, status STRING>')
 FROM cel_evaluate(input => TABLE readings_with_policy, policy => DESCRIPTOR(policy));

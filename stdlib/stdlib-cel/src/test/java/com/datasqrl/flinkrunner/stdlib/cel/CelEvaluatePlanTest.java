@@ -106,14 +106,51 @@ class CelEvaluatePlanTest {
         .containsExactly("my-col", "in", "1st");
   }
 
+  /** Names that are and are not CEL identifiers, and every literal and reserved word of CEL. */
   static Stream<String> columnNames() {
-    return Stream.concat(
-        Stream.of("temp", "Temp", "_temp", "temp_2", "my-col", "my col", "1st", "EXPR$0", "ümlaut"),
-        CelEvaluatePlan.CEL_RESERVED_WORDS.stream().sorted());
+    return Stream.of(
+        "temp",
+        "Temp",
+        "_temp",
+        "temp_2",
+        "has",
+        "size",
+        "int",
+        "dyn",
+        "type",
+        "my-col",
+        "my col",
+        "1st",
+        "EXPR$0",
+        "ümlaut",
+        " temp",
+        "temp ",
+        "temp//comment",
+        "true",
+        "false",
+        "null",
+        "in",
+        "as",
+        "break",
+        "const",
+        "continue",
+        "else",
+        "for",
+        "function",
+        "if",
+        "import",
+        "let",
+        "loop",
+        "package",
+        "namespace",
+        "return",
+        "var",
+        "void",
+        "while");
   }
 
   /**
-   * Checks {@link CelEvaluatePlan#isCelIdentifier} against the real CEL parser: a policy can read a
+   * Checks {@link PolicyEvaluator#isCelIdentifier} against a real policy: a policy can read a
    * column exactly when the check accepts its name.
    */
   @ParameterizedTest
@@ -127,6 +164,6 @@ class CelEvaluatePlanTest {
 
     assertThat(Boolean.TRUE.equals(policyResult.matched()))
         .as("a policy reads the column '%s': %s", columnName, policyResult.error())
-        .isEqualTo(CelEvaluatePlan.isCelIdentifier(columnName));
+        .isEqualTo(PolicyEvaluator.isCelIdentifier(columnName));
   }
 }

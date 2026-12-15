@@ -29,7 +29,6 @@
   <name>StdLib CEL</name>
 
   <properties>
-    <cel.version>0.10.1</cel.version>
     <cel.shaded.prefix>com.datasqrl.flinkrunner.stdlib.cel.shaded</cel.shaded.prefix>
   </properties>
 
@@ -127,6 +126,14 @@
                 </includes>
               </artifactSet>
               <relocations>
+                <relocation>
+                  <pattern>dev.cel</pattern>
+                  <shadedPattern>${cel.shaded.prefix}.dev.cel</shadedPattern>
+                </relocation>
+                <relocation>
+                  <pattern>cel.parser.internal</pattern>
+                  <shadedPattern>${cel.shaded.prefix}.cel.parser.internal</shadedPattern>
+                </relocation>
                 <relocation>
                   <pattern>com.google.common</pattern>
                   <shadedPattern>${cel.shaded.prefix}.com.google.common</shadedPattern>

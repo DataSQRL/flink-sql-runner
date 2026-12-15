@@ -91,12 +91,12 @@ class CelEvaluatePlanningTest {
             "code",
             "event_time",
             "policy",
-            "matched",
-            "error",
+            "cel_matched",
+            "cel_error",
             "rowtime");
-    assertThat(schema.getColumn("matched").orElseThrow().getDataType().toString())
+    assertThat(schema.getColumn("cel_matched").orElseThrow().getDataType().toString())
         .isEqualTo("BOOLEAN");
-    assertThat(schema.getColumn("error").orElseThrow().getDataType().toString())
+    assertThat(schema.getColumn("cel_error").orElseThrow().getDataType().toString())
         .isEqualTo("STRING");
     var rowtime = schema.getColumn("rowtime").orElseThrow();
     assertThat(LogicalTypeChecks.isRowtimeAttribute(rowtime.getDataType().getLogicalType()))
@@ -107,7 +107,9 @@ class CelEvaluatePlanningTest {
   void givenInputWithoutEventTime_whenPlanned_thenNoOnTimeIsNeeded() {
     var schema = schema("input => TABLE readings_without_time, policy => DESCRIPTOR(policy)");
 
-    assertThat(schema.getColumnNames()).endsWith("matched", "error").doesNotContain("rowtime");
+    assertThat(schema.getColumnNames())
+        .endsWith("cel_matched", "cel_error")
+        .doesNotContain("rowtime");
   }
 
   @Test
@@ -119,9 +121,9 @@ class CelEvaluatePlanningTest {
         SELECT device, temp, CAST(opens_at AS TIME(0)) AS closes_at, 'temp > 80' AS policy
         FROM readings_without_time_columns""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated (matched BOOLEAN, error STRING) WITH ('connector' = 'blackhole')");
+        "CREATE TABLE evaluated (cel_matched BOOLEAN, cel_error STRING) WITH ('connector' = 'blackhole')");
     var insert =
-        "INSERT INTO evaluated SELECT matched, error FROM cel_evaluate("
+        "INSERT INTO evaluated SELECT cel_matched, cel_error FROM cel_evaluate("
             + "input => TABLE readings_with_closing_time, policy => DESCRIPTOR(policy))";
 
     try (var logs = LogCapture.of(cel_evaluate.class)) {
@@ -145,10 +147,10 @@ class CelEvaluatePlanningTest {
         SELECT device, temp AS `max-temp`, 'temp > 80' AS policy
         FROM readings_without_time_columns""");
     tEnv.executeSql(
-        "CREATE TABLE evaluated_hyphen (matched BOOLEAN, error STRING)"
+        "CREATE TABLE evaluated_hyphen (cel_matched BOOLEAN, cel_error STRING)"
             + " WITH ('connector' = 'blackhole')");
     var insert =
-        "INSERT INTO evaluated_hyphen SELECT matched, error FROM cel_evaluate("
+        "INSERT INTO evaluated_hyphen SELECT cel_matched, cel_error FROM cel_evaluate("
             + "input => TABLE readings_with_hyphen_name, policy => DESCRIPTOR(policy))";
 
     try (var logs = LogCapture.of(cel_evaluate.class)) {
@@ -198,13 +200,13 @@ class CelEvaluatePlanningTest {
   void givenInputWithAnAppendedColumnName_whenPlanned_thenValidationFails() {
     tEnv.executeSql(
         "CREATE TEMPORARY VIEW clashing AS "
-            + "SELECT device, 'temp > 80' AS policy, TRUE AS matched FROM readings_without_time");
+            + "SELECT device, 'temp > 80' AS policy, TRUE AS cel_matched FROM readings_without_time");
 
     assertThatThrownBy(() -> schema("input => TABLE clashing, policy => DESCRIPTOR(policy)"))
         .satisfies(
             error ->
                 assertThat(stackTrace(error))
-                    .contains("the input already contains the column(s) [matched]"));
+                    .contains("the input already contains the column(s) [cel_matched]"));
   }
 
   @Test

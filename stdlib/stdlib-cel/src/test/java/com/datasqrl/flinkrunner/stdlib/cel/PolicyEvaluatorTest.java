@@ -174,11 +174,106 @@ class PolicyEvaluatorTest {
 
   @Test
   void givenDynColumn_whenPolicyReturnsNoBoolean_thenErrorIsReported() {
-    var policyResult = evaluate("address.city", reading(90, "ACTIVE"));
+    var policyResult = evaluate("tags[0]", reading(90, "ACTIVE"));
 
     assertThat(policyResult.matched()).isNull();
     assertThat(policyResult.error())
         .isEqualTo("The policy returned String, but it must return a boolean.");
+  }
+
+  /** A ROW column is a struct, so CEL checks its fields when the policy compiles. */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          unknown field         | address.ctiy == "Berlin" | undefined field 'ctiy'
+          wrong field type      | address.city > 5         | found no matching overload for '_>_' applied to '(wrapper(string), int)'
+          field is no boolean   | address.city             | expected type 'bool' but found 'wrapper(string)'
+          """)
+  void givenRowColumn_whenPolicyMisusesAField_thenCompileErrorIsReported(
+      String name, String policy, String expectedError) {
+    var policyResult = evaluate(policy, reading(90, "ACTIVE"));
+
+    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.error()).contains(expectedError);
+  }
+
+  /**
+   * A nullable ARRAY is a CEL dyn and a nullable ROW is a struct. A policy can test both with
+   * {@code == null}.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          address == null                                 | true
+          address != null && address.city == "Berlin"    | false
+          tags == null                                    | true
+          tags != null && tags.exists(tag, tag == "lab") | false
+          """)
+  void givenNullArrayAndRow_whenPolicyTestsThemForNull_thenItEvaluates(
+      String policy, boolean expectedMatched) {
+    var readingWithoutTagsAndAddress = reading(90, "ACTIVE");
+    readingWithoutTagsAndAddress.setField(5, null);
+    readingWithoutTagsAndAddress.setField(6, null);
+
+    assertThat(evaluate(policy, readingWithoutTagsAndAddress))
+        .isEqualTo(PolicyResult.of(expectedMatched));
+  }
+
+  /** A ROW inside an ARRAY is a struct too, so CEL also checks the fields of each element. */
+  @Test
+  void givenArrayOfRows_whenPolicyReadsTheElementFields_thenTheFieldsAreChecked() {
+    var stops =
+        new PolicyVariable(
+            "stops",
+            0,
+            DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD("city", DataTypes.STRING())))
+                .notNull()
+                .getLogicalType());
+    var stopsEvaluator = new PolicyEvaluator(List.of(stops), Map.of());
+    var route = Row.of((Object) new Row[] {Row.of("Hamburg"), Row.of("Berlin")});
+
+    assertThat(stopsEvaluator.evaluate("stops.exists(stop, stop.city == \"Berlin\")", route))
+        .isEqualTo(PolicyResult.of(true));
+    assertThat(
+            stopsEvaluator.evaluate("stops.exists(stop, stop.ctiy == \"Berlin\")", route).error())
+        .contains("undefined field 'ctiy'");
+  }
+
+  @Test
+  void givenNestedMacrosAboveTheIterationLimit_whenEvaluated_thenErrorIsReported() {
+    // Six nested macros over ten elements each run 10^6 iterations, ten times the limit.
+    var millionIterations = "true";
+    for (var loopVariable : List.of("a", "b", "c", "d", "e", "f")) {
+      millionIterations =
+          "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].all(%s, %s)".formatted(loopVariable, millionIterations);
+    }
+
+    var policyResult = evaluate(millionIterations, reading(90, "ACTIVE"));
+
+    assertThat(policyResult.matched()).isNull();
+    assertThat(policyResult.error())
+        .contains("Iteration budget exceeded: " + PolicyEvaluator.MAX_COMPREHENSION_ITERATIONS);
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          wait_time < duration("0s")              | true
+          wait_time > duration("-2s")             | true
+          string(wait_time) == "-1.500s"          | true
+          """)
+  void givenNegativeIntervalWithFractionalSecond_whenPolicyReadsIt_thenItEvaluates(
+      String policy, boolean expectedMatched) {
+    var earlyReading = reading(90, "ACTIVE");
+    earlyReading.setField(9, Duration.ofMillis(-1500));
+
+    assertThat(evaluate(policy, earlyReading)).isEqualTo(PolicyResult.of(expectedMatched));
   }
 
   @Test

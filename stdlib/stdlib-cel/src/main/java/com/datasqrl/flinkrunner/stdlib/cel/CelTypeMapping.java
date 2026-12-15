@@ -15,20 +15,25 @@
  */
 package com.datasqrl.flinkrunner.stdlib.cel;
 
+import com.google.common.collect.ImmutableCollection;
+import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
 import com.google.protobuf.NullValue;
 import com.google.protobuf.Timestamp;
 import dev.cel.common.types.CelType;
+import dev.cel.common.types.CelTypeProvider;
 import dev.cel.common.types.ListType;
 import dev.cel.common.types.NullableType;
 import dev.cel.common.types.SimpleType;
+import dev.cel.common.types.StructType;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,13 +60,19 @@ import org.apache.flink.types.Row;
  *   <tr><td>INTERVAL DAY TO SECOND</td><td>duration</td></tr>
  *   <tr><td>ARRAY&lt;T&gt;</td><td>list(T)</td></tr>
  *   <tr><td>MAP&lt;K, V&gt;</td><td>map(K, V), for a string, integer or boolean key</td></tr>
- *   <tr><td>ROW</td><td>map(string, dyn), keyed by field name</td></tr>
+ *   <tr><td>ROW</td><td>a struct with one typed field for each Flink field</td></tr>
  * </table>
  *
  * <p>A nullable scalar becomes a CEL wrapper type, so a policy can test it with {@code == null}. A
- * nullable ARRAY, MAP or ROW becomes {@code dyn}, because CEL has no wrapper type for them and a
- * typed list or map cannot be compared with {@code null}. Other Flink types, such as TIME, INTERVAL
- * YEAR TO MONTH and RAW, have no CEL type: {@link #celType} returns empty for them.
+ * nullable ARRAY or MAP becomes {@code dyn}, because CEL has no wrapper type for them and a typed
+ * list or map cannot be compared with {@code null}. A struct can be compared with {@code null}, so
+ * a nullable ROW keeps its struct type.
+ *
+ * <p>A ROW struct is named after its Flink type, for example {@code ROW<`city` STRING>}, and a
+ * policy reads its fields with {@code address.city}. A ROW with a field name that is not a CEL
+ * identifier becomes {@code map(string, dyn)}, because a policy can read such a field only by key:
+ * {@code address["my-field"]}. Other Flink types, such as TIME, INTERVAL YEAR TO MONTH and RAW,
+ * have no CEL type: {@link #celType} returns empty for them.
  *
  * <p>The values are the external Flink values of a {@link Row}. A NULL becomes the CEL null value.
  */
@@ -71,13 +82,53 @@ final class CelTypeMapping {
 
   /** Returns the CEL type of a Flink type, or empty if CEL cannot represent it. */
   static Optional<CelType> celType(LogicalType flinkType) {
-    var isComposite = isComposite(flinkType);
     var nonNullCelType = nonNullCelType(flinkType);
-    if (nonNullCelType.isEmpty() || !flinkType.isNullable()) {
+    if (nonNullCelType.isEmpty()
+        || !flinkType.isNullable()
+        || nonNullCelType.get() instanceof StructType) {
       return nonNullCelType;
     }
 
-    return Optional.of(isComposite ? SimpleType.DYN : NullableType.create(nonNullCelType.get()));
+    return Optional.of(
+        isComposite(flinkType) ? SimpleType.DYN : NullableType.create(nonNullCelType.get()));
+  }
+
+  /**
+   * Returns a type provider that knows every ROW struct in the given CEL types, also the structs
+   * inside lists, maps and other structs. The compiler needs it to check the fields of a struct.
+   */
+  static CelTypeProvider structTypeProvider(Collection<CelType> celTypes) {
+    var structTypesByName = new LinkedHashMap<String, CelType>();
+    for (var celType : celTypes) {
+      collectStructTypes(celType, structTypesByName);
+    }
+    var structTypes = ImmutableSet.copyOf(structTypesByName.values());
+
+    return new CelTypeProvider() {
+      @Override
+      public ImmutableCollection<CelType> types() {
+        return structTypes;
+      }
+
+      @Override
+      public Optional<CelType> findType(String typeName) {
+        return Optional.ofNullable(structTypesByName.get(typeName));
+      }
+    };
+  }
+
+  private static void collectStructTypes(CelType celType, Map<String, CelType> structTypesByName) {
+    if (celType instanceof StructType structType) {
+      if (structTypesByName.putIfAbsent(structType.name(), structType) == null) {
+        for (var field : structType.fields()) {
+          collectStructTypes(field.type(), structTypesByName);
+        }
+      }
+      return;
+    }
+    for (var parameterType : celType.parameters()) {
+      collectStructTypes(parameterType, structTypesByName);
+    }
   }
 
   private static Optional<CelType> nonNullCelType(LogicalType flinkType) {
@@ -92,10 +143,30 @@ final class CelTypeMapping {
       case INTERVAL_DAY_TIME -> Optional.of(SimpleType.DURATION);
       case ARRAY -> celType(((ArrayType) flinkType).getElementType()).map(ListType::create);
       case MAP -> mapCelType((MapType) flinkType);
-      case ROW ->
-          Optional.of(dev.cel.common.types.MapType.create(SimpleType.STRING, SimpleType.DYN));
+      case ROW -> Optional.of(rowCelType((RowType) flinkType));
       default -> Optional.empty();
     };
+  }
+
+  /**
+   * A ROW becomes a struct with one typed field for each Flink field that CEL can hold, so a policy
+   * that reads an unknown field, or compares a field with a value of another type, fails when it
+   * compiles.
+   */
+  private static CelType rowCelType(RowType rowType) {
+    var fieldCelTypes = new LinkedHashMap<String, CelType>();
+    for (var field : rowType.getFields()) {
+      if (!PolicyEvaluator.isCelIdentifier(field.getName())) {
+        return dev.cel.common.types.MapType.create(SimpleType.STRING, SimpleType.DYN);
+      }
+      celType(field.getType())
+          .ifPresent(fieldCelType -> fieldCelTypes.put(field.getName(), fieldCelType));
+    }
+
+    return StructType.create(
+        rowType.copy(true).asSummaryString(),
+        ImmutableSet.copyOf(fieldCelTypes.keySet()),
+        fieldName -> Optional.ofNullable(fieldCelTypes.get(fieldName)));
   }
 
   private static Optional<CelType> mapCelType(MapType flinkMapType) {
@@ -157,11 +228,18 @@ final class CelTypeMapping {
         .build();
   }
 
+  /**
+   * A Java duration always has positive nanos: -1.5 s is -2 s plus 0.5 s. A protobuf duration needs
+   * the same sign in both fields: -1.5 s is -1 s and -0.5 s.
+   */
   private static Duration duration(java.time.Duration javaDuration) {
-    return Duration.newBuilder()
-        .setSeconds(javaDuration.getSeconds())
-        .setNanos(javaDuration.getNano())
-        .build();
+    var seconds = javaDuration.getSeconds();
+    var nanos = javaDuration.getNano();
+    if (seconds < 0 && nanos > 0) {
+      seconds += 1;
+      nanos -= 1_000_000_000;
+    }
+    return Duration.newBuilder().setSeconds(seconds).setNanos(nanos).build();
   }
 
   private static List<Object> celList(Object[] flinkElements, LogicalType elementType) {

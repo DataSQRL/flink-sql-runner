@@ -52,12 +52,13 @@ import org.apache.flink.types.Row;
  * <p>The policy column holds a CEL expression that returns a boolean, for example {@code temp > 80
  * && status == "ACTIVE"}. Every other input column is a CEL variable of the same name, typed from
  * its Flink type during planning (see {@link CelTypeMapping}). The output is the input columns,
- * followed by {@code matched BOOLEAN} and {@code error STRING}:
+ * followed by {@code cel_matched BOOLEAN} and {@code cel_error STRING}:
  *
  * <ul>
- *   <li>The policy returns a boolean: {@code matched} is that boolean, {@code error} is NULL.
- *   <li>The policy fails to compile or to evaluate: {@code matched} is NULL, {@code error} holds
- *       the reason. The job continues.
+ *   <li>The policy returns a boolean: {@code cel_matched} is that boolean, {@code cel_error} is
+ *       NULL.
+ *   <li>The policy fails to compile or to evaluate: {@code cel_matched} is NULL, {@code cel_error}
+ *       holds the reason. The job continues.
  *   <li>The policy is NULL: both columns are NULL.
  * </ul>
  *

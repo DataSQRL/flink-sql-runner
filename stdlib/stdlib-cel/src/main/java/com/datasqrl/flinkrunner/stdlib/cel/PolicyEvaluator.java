@@ -18,6 +18,8 @@ package com.datasqrl.flinkrunner.stdlib.cel;
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
 import dev.cel.common.CelOptions;
 import dev.cel.common.CelValidationException;
+import dev.cel.common.ast.CelExpr.ExprKind;
+import dev.cel.common.types.CelType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerBuilder;
@@ -26,6 +28,7 @@ import dev.cel.parser.CelStandardMacro;
 import dev.cel.runtime.CelEvaluationException;
 import dev.cel.runtime.CelRuntime;
 import dev.cel.runtime.CelRuntimeFactory;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,11 +55,23 @@ final class PolicyEvaluator {
   static final int COMPILED_POLICY_CACHE_SIZE = 1000;
 
   /**
+   * The most iterations that the macros of one evaluation ({@code all}, {@code exists}, {@code
+   * map}, {@code filter}) can run. Nested macros multiply their iterations, so a valid policy can
+   * need more steps than a job can ever run. Above the limit, the evaluation fails with an error
+   * row.
+   */
+  static final int MAX_COMPREHENSION_ITERATIONS = 100_000;
+
+  /**
    * Lets an int column and a double literal, or the reverse, compare with each other. Without it,
-   * {@code amount >= 100} fails for a DOUBLE column, because {@code 100} is a CEL int.
+   * {@code amount >= 100} fails for a DOUBLE column, because {@code 100} is a CEL int. Also limits
+   * the macro iterations to {@link #MAX_COMPREHENSION_ITERATIONS}.
    */
   private static final CelOptions CEL_OPTIONS =
-      CelOptions.current().enableHeterogeneousNumericComparisons(true).build();
+      CelOptions.current()
+          .enableHeterogeneousNumericComparisons(true)
+          .comprehensionMaxIterations(MAX_COMPREHENSION_ITERATIONS)
+          .build();
 
   /** Finds the names in a CEL compile error such as "undeclared reference to 'opens_at'". */
   private static final Pattern UNDECLARED_REFERENCE =
@@ -95,11 +110,16 @@ final class PolicyEvaluator {
     this.unsupportedColumnTypes = unsupportedColumnTypes;
 
     var compilerBuilder = policyCompilerBuilder();
+    var variableCelTypes = new ArrayList<CelType>(policyVariables.size());
     for (var policyVariable : policyVariables) {
-      compilerBuilder.addVar(
-          policyVariable.name(), CelTypeMapping.celType(policyVariable.columnType()).orElseThrow());
+      var variableCelType = CelTypeMapping.celType(policyVariable.columnType()).orElseThrow();
+      compilerBuilder.addVar(policyVariable.name(), variableCelType);
+      variableCelTypes.add(variableCelType);
     }
-    this.compiler = compilerBuilder.build();
+    this.compiler =
+        compilerBuilder
+            .setTypeProvider(CelTypeMapping.structTypeProvider(variableCelTypes))
+            .build();
     this.runtime = CelRuntimeFactory.standardCelRuntimeBuilder().setOptions(CEL_OPTIONS).build();
     this.compiledPolicies =
         new LinkedHashMap<>(16, 0.75f, true) {
@@ -131,6 +151,21 @@ final class PolicyEvaluator {
       return null;
     } catch (CelValidationException parseError) {
       return parseError.getMessage();
+    }
+  }
+
+  /**
+   * Checks whether a policy can read a variable with this name. The CEL parser reads the name
+   * alone, and the name passes only if the result is an identifier with the same name. The parser
+   * applies the CEL rules, so {@code my-col} (a subtraction), {@code in} (a reserved word) and
+   * {@code true} (a constant) do not pass.
+   */
+  static boolean isCelIdentifier(String name) {
+    try {
+      var parsedName = GRAMMAR_PARSER.parse(name).getAst().getExpr();
+      return parsedName.getKind() == ExprKind.Kind.IDENT && parsedName.ident().name().equals(name);
+    } catch (CelValidationException parseError) {
+      return false;
     }
   }
 

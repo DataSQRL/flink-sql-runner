@@ -14,14 +14,14 @@ ReadingsWithPolicy := SELECT r.device, r.temp, r.status, r.event_time, p.policy
   JOIN _ReadingPolicyCur FOR SYSTEM_TIME AS OF r.event_time AS p
     ON p.rule_set = r.rule_set;
 
-ReadingResult := SELECT device, event_time, matched, error
+ReadingResult := SELECT device, event_time, cel_matched, cel_error
   FROM cel_evaluate(
     input   => TABLE ReadingsWithPolicy,
     policy  => DESCRIPTOR(policy),       -- exactly one STRING column
     on_time => DESCRIPTOR(event_time));  -- required if the input has an event-time attribute
 ```
 
-With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `matched = true`.
+With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `cel_matched = true`.
 
 ## Policy variables
 
@@ -41,11 +41,12 @@ A policy can read a column only if the column name is a CEL identifier: a letter
 | `INTERVAL DAY TO SECOND` | `duration`: `INTERVAL '2' HOUR` is `duration("2h")` |
 | `ARRAY<T>` | `list(T)` |
 | `MAP<K, V>` with a string, integer or boolean key | `map(K, V)` |
-| `ROW` | `map(string, dyn)`, keyed by field name |
+| `ROW` | a struct with one typed field for each Flink field: a policy reads `address.city` |
 
 - A `DECIMAL` becomes a `double`, which keeps about 15 significant digits. Compare large or exact amounts in SQL, or cast them to `STRING`.
 - A nullable scalar column is a CEL wrapper type, so a policy can test it: `temp != null && temp > 80`. Without the test, a NULL value gives an evaluation error.
-- A nullable `ARRAY`, `MAP` or `ROW` column is `dyn`. A policy can test it with `== null`, but the compiler does not check its element types.
+- A nullable `ARRAY` or `MAP` column is `dyn`. A policy can test it with `== null`, but the compiler does not check its element types.
+- A `ROW` keeps its field types, also when it is nullable or inside an `ARRAY`. So a wrong field name, such as `address.ctiy`, fails when the policy compiles, and `cel_check` rejects it. A nullable `ROW` can be tested with `== null`. A `ROW` with a field name that is not a CEL identifier becomes `map(string, dyn)`, and a policy reads its fields by key: `address["my-field"]`.
 - `TIMESTAMP` and `DATE` have no time zone, so they are read as UTC. A date column compares at midnight UTC, not at midnight in local time: `installed_on < timestamp("2025-06-01T00:00:00Z")`. To compare in another time zone, convert the column in SQL first.
 - Columns of other types, such as `TIME` and `INTERVAL YEAR TO MONTH`, are not variables, because CEL has no type for them. A policy that reads one fails with an error that names the column type, for example: `Column 'opens_at' has the type TIME(0), which a CEL policy cannot read. Convert it in SQL before cel_evaluate, for example to a STRING.`
 - An int and a double compare with each other: `amount >= 100` works for a `DOUBLE` column. In arithmetic, write a double literal with a double column: `amount + 1.0`.
@@ -58,24 +59,24 @@ The output contains all input columns, followed by these appended columns, follo
 
 | Column | Type | Value |
 |---|---|---|
-| `matched` | `BOOLEAN` | The result of the policy. NULL when the policy fails or is NULL. |
-| `error` | `STRING` | Why the policy failed to compile or to evaluate. NULL otherwise. |
+| `cel_matched` | `BOOLEAN` | The result of the policy. NULL when the policy fails or is NULL. |
+| `cel_error` | `STRING` | Why the policy failed to compile or to evaluate. NULL otherwise. |
 
-| Case | `matched` | `error` |
+| Case | `cel_matched` | `cel_error` |
 |---|---|---|
 | The policy returns a boolean | the boolean | NULL |
 | The policy does not compile, for example an unknown column or a type error | NULL | the compile error |
 | The evaluation fails, for example a comparison with a NULL value | NULL | the evaluation error |
 | The policy is NULL, for example no policy version matches a `LEFT JOIN` | NULL | NULL |
 
-A failed policy never fails the job. Filter or alert on `error IS NOT NULL` to find bad policies.
+A failed policy never fails the job. Filter or alert on `cel_error IS NOT NULL` to find bad policies.
 
 ## Planning errors
 
 The call fails during planning when:
 
 - `policy` names no column, more than one column, a missing column, or a column that is not a string.
-- The input already has a column named `matched` or `error`.
+- The input already has a column named `cel_matched` or `cel_error`.
 - The input is not insert-only.
 - The input has an event-time attribute and `on_time` does not name it.
 
@@ -131,10 +132,11 @@ cel_evaluate: policies cannot read these columns, because CEL has no type for th
 cel_evaluate: policies cannot read these columns, because their names are not CEL identifiers: max-temp. Rename them in SQL before cel_evaluate, for example `my-col` AS my_col.
 ```
 
-The job still starts. Only a policy that reads such a column fails, at runtime, with the error in the `error` column.
+The job still starts. Only a policy that reads such a column fails, at runtime, with the error in the `cel_error` column.
 
 ## Runtime
 
 - Each policy text compiles once per parallel instance. The compiled program, or the compile error, is cached for the 1000 most recently used policies.
+- One evaluation runs at most 100,000 macro iterations (`all`, `exists`, `map`, `filter`). Nested macros multiply their iterations. A policy that needs more fails with `Iteration budget exceeded` in `cel_error`, so it cannot block the job.
 - The input has row semantics, so the function does not shuffle rows by key. It keeps no state and registers no timers.
 - CEL and its dependencies (Guava, Protobuf, ANTLR, RE2/J, ThreeTen-Extra) are shaded and relocated into this module's JAR, so they cannot conflict with other versions on the classpath.
