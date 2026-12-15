@@ -309,12 +309,16 @@ class PolicyEvaluatorTest {
   }
 
   private static PolicyResult evaluate(String outputType, String policy) {
+    return evaluateOutputType(outputType, policy, reading(90, "ACTIVE"));
+  }
+
+  private static PolicyResult evaluateOutputType(String outputType, String policy, Row input) {
     var outputTypeEvaluator =
         new PolicyEvaluator(
             READING_VARIABLES,
             UNSUPPORTED_COLUMN_TYPES,
             CelEvaluatePlan.parseOutputType(outputType, "test"));
-    return outputTypeEvaluator.evaluate(policy, reading(90, "ACTIVE"));
+    return outputTypeEvaluator.evaluate(policy, input);
   }
 
   static Stream<Arguments> outputTypes() {
@@ -371,5 +375,35 @@ class PolicyEvaluatorTest {
 
     assertThat(policyResult.output()).isNull();
     assertThat(policyResult.error()).contains(expectedError);
+  }
+
+  /** A NULL output without an error means "no policy", so a null result is an error. */
+  @ParameterizedTest(name = "{0}: {1}")
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          BOOLEAN | tags[0] | The policy returned null, but the output type is BOOLEAN.
+          STRING  | tags[0] | The policy returned null, but the output type is STRING.
+          """)
+  void givenNullFromAColumn_whenItIsThePolicyResult_thenErrorIsReported(
+      String outputType, String policy, String expectedError) {
+    var readingWithNullTag = reading(90, "ACTIVE");
+    readingWithNullTag.setField(5, new String[] {null});
+
+    var policyResult = evaluateOutputType(outputType, policy, readingWithNullTag);
+
+    assertThat(policyResult).isEqualTo(PolicyResult.failed(expectedError));
+  }
+
+  @Test
+  void givenNullElement_whenThePolicyReturnsTheArray_thenTheNullElementIsKept() {
+    var readingWithNullTag = reading(90, "ACTIVE");
+    readingWithNullTag.setField(5, new String[] {null});
+
+    var policyResult = evaluateOutputType("ARRAY<STRING>", "tags", readingWithNullTag);
+
+    assertThat(policyResult.error()).isNull();
+    assertThat(policyResult.output()).isEqualTo(new String[] {null});
   }
 }

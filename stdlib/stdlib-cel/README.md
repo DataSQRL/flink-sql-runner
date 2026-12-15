@@ -48,7 +48,7 @@ SELECT device, cel_output AS message, cel_error
 - A policy whose result has another type fails to compile, so `cel_check` rejects it.
 - The compiler cannot check every result, for example the result of a `dyn` column or a list with mixed types such as `[temp, "x"]`. Such a result fails when it is evaluated, with an error such as `The policy returned String, but the output type is INT.`
 - An integer result that does not fit an `INT`, `SMALLINT` or `TINYINT` output fails when it is evaluated. A `DECIMAL` output rounds the CEL double to the scale, and fails if the value does not fit the precision.
-- A policy cannot return `null`. CEL also rejects `temp > 80 ? "too hot" : null`, so return an empty value, such as `""` or `{}`, for "no result".
+- A policy cannot return `null`. The compiler rejects a `null` result, and also `temp > 80 ? "too hot" : null`. A null that comes from a column at runtime, such as `tags[0]` for `tags = [NULL]`, gives the error `The policy returned null, but the output type is STRING.` Return an empty value, such as `""` or `{}`, for "no result". A null inside an `ARRAY` or `MAP` result is valid.
 
 ## Policy variables
 

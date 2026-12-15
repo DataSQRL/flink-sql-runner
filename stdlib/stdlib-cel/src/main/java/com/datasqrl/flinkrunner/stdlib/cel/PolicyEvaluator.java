@@ -16,6 +16,7 @@
 package com.datasqrl.flinkrunner.stdlib.cel;
 
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
+import com.google.protobuf.NullValue;
 import dev.cel.common.CelOptions;
 import dev.cel.common.CelValidationException;
 import dev.cel.common.ast.CelExpr.ExprKind;
@@ -199,6 +200,14 @@ final class PolicyEvaluator {
       policyResult = compiledPolicy.program().eval(celVariables(input));
     } catch (CelEvaluationException evaluationError) {
       return PolicyResult.failed(evaluationError.getMessage());
+    }
+
+    // The output column is nullable, but a NULL output with no error means "no policy". The
+    // compiler rejects a null literal, but a nullable column can still give null at runtime.
+    if (policyResult instanceof NullValue) {
+      return PolicyResult.failed(
+          "The policy returned null, but the output type is %s."
+              .formatted(outputDataType.getLogicalType().asSummaryString()));
     }
 
     try {
