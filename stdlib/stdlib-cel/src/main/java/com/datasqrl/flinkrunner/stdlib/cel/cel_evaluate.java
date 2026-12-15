@@ -44,7 +44,6 @@ import org.apache.flink.types.Row;
  *
  * <pre>{@code
  * SELECT * FROM cel_evaluate(
- *   input   => TABLE readings_with_policy,
  *   input       => TABLE readings_with_policy,
  *   policy      => DESCRIPTOR(policy),
  *   output_type => 'STRING',
