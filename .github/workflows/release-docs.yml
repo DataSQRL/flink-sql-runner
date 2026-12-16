@@ -44,3 +44,9 @@ jobs:
             target=(--branch "$REF_NAME")
           fi
           python3 .github/scripts/check-release-docs.py "${target[@]}"
+
+      - name: Check the stdlib docs parse as YAML
+        run: |
+          for f in stdlib-docs/library-functions.yml stdlib-docs/system-functions.yml; do
+            yq e '.' "$f" > /dev/null || { echo "::error file=$f::invalid YAML"; exit 1; }
+          done
