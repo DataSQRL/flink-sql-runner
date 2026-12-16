@@ -71,7 +71,7 @@ jobs:
         run: |
           echo "session_id=$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
           if [[ -n "$SHARD_COORDINATOR_URL" ]]; then
-            echo "shards=[1,2,3]" >> "$GITHUB_OUTPUT"
+            echo "shards=[1,2]" >> "$GITHUB_OUTPUT"
           else
             echo "shards=[1]" >> "$GITHUB_OUTPUT"
           fi
