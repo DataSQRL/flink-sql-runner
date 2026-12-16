@@ -600,6 +600,7 @@
         <artifactId>maven-failsafe-plugin</artifactId>
         <version>${maven-surefire-plugin.version}</version>
         <configuration>
+          <forkCount>2</forkCount>
           <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
           <redirectTestOutputToFile>true</redirectTestOutputToFile>
         </configuration>
