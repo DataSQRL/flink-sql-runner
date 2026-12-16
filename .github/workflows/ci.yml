@@ -30,8 +30,6 @@ jobs:
     outputs:
       project-version: ${{ steps.version.outputs.project_version }}
       flink-version-label: ${{ steps.version.outputs.flink_version_label }}
-      shards: ${{ steps.shards.outputs.shards }}
-      shard-session-id: ${{ steps.shards.outputs.session_id }}
 
     steps:
       - name: Checkout code
@@ -47,7 +45,7 @@ jobs:
       - name: Download dependencies
         if: steps.jdk.outputs.cache-hit != 'true'
         run: |
-          mvn -B -Pcoordinator org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline de.qaware.maven:go-offline-maven-plugin:1.2.8:resolve-dependencies
+          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline de.qaware.maven:go-offline-maven-plugin:1.2.8:resolve-dependencies
           mvn -B -f flink-sql-runner/pom.xml org.apache.maven.plugins:maven-resources-plugin:3.3.1:resources
           mvn -B validate
 
@@ -62,19 +60,6 @@ jobs:
             echo "project_version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)" >> $GITHUB_OUTPUT
           fi
           echo "flink_version_label=$(mvn help:evaluate -Dexpression=flink.version.label -q -DforceStdout)" >> $GITHUB_OUTPUT
-
-      # Forks and Dependabot get no secrets, so they run the integration tests unsharded.
-      - name: Plan the integration test shards
-        id: shards
-        env:
-          SHARD_COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
-        run: |
-          echo "session_id=$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
-          if [[ -n "$SHARD_COORDINATOR_URL" ]]; then
-            echo "shards=[1,2]" >> "$GITHUB_OUTPUT"
-          else
-            echo "shards=[1]" >> "$GITHUB_OUTPUT"
-          fi
 
   unit-test:
     runs-on: ubuntu-latest
@@ -98,24 +83,21 @@ jobs:
         run: mvn -B test
 
   integration-test:
-    name: integration-test (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     needs: [ cache-dependencies, base-image ]
     timeout-minutes: 30
-
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.cache-dependencies.outputs.shards) }}
 
     permissions:
       contents: read
       packages: read
 
+    env:
+      BASE_IMAGE: ${{ needs.base-image.outputs.image }}
+
     steps:
-      - name: Pull the test container images in the background
+      - name: Pull the images the integration tests need in the background
         run: |
-          for image in postgres:18 docker.redpanda.com/redpandadata/redpanda:v23.1.2; do
+          for image in "$BASE_IMAGE" postgres:18 docker.redpanda.com/redpandadata/redpanda:v23.1.2; do
             nohup docker pull -q "$image" > /dev/null 2>&1 &
           done
 
@@ -127,23 +109,8 @@ jobs:
       - name: Setup JDK
         uses: ./.github/actions/setup-jdk
 
-      - name: Pull the base image
-        env:
-          BASE_IMAGE: ${{ needs.base-image.outputs.image }}
-        run: docker pull "$BASE_IMAGE" && docker tag "$BASE_IMAGE" flink-sql-runner-base
-
       - name: Run integration tests
-        env:
-          SHARD_COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
-          SHARD_COORDINATOR_SECRET: ${{ secrets.CI_COORDINATOR_TOKEN }}
-          SHARD_SESSION_ID: ${{ needs.cache-dependencies.outputs.shard-session-id }}
-          SHARD_INDEX: ${{ strategy.job-index }}
-          SHARD_COUNT: ${{ strategy.job-total }}
-          SHARD_ATTEMPT: ${{ github.run_attempt }}
-          SHARD_METADATA_CI: github-actions
-          SHARD_METADATA_RUN_ID: ${{ github.run_id }}
-          SHARD_METADATA_SHA: ${{ github.sha }}
-        run: mvn -B install -Dtest=skip -Ddocker.base.skip=true ${SHARD_COORDINATOR_URL:+-Pcoordinator}
+        run: mvn -B install -Dtest=skip -Ddocker.base.skip=true -Ddocker.base.image="$BASE_IMAGE"
 
   maven-deploy:
     runs-on: ubuntu-latest

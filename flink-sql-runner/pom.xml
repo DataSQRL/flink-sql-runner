@@ -568,6 +568,8 @@
               <skip>${docker.skip}</skip>
               <arguments>
                 <argument>build</argument>
+                <argument>--build-arg</argument>
+                <argument>BASE_IMAGE=${docker.base.image}</argument>
                 <argument>--tag</argument>
                 <argument>flink-sql-runner</argument>
                 <argument>.</argument>
