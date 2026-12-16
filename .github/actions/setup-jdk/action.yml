@@ -1,15 +1,28 @@
 name: 'Setup JDK'
 description: 'Sets up JDK 17 with Maven caching, and retries Maven Central throttling for longer'
 
+inputs:
+  cache-read-only:
+    description: 'Restore the Maven cache without saving it'
+    required: false
+    default: 'false'
+
+outputs:
+  cache-hit:
+    description: 'Whether the Maven cache matched the hash of the poms exactly'
+    value: ${{ steps.java.outputs.cache-hit }}
+
 runs:
   using: 'composite'
   steps:
     - name: Set up JDK
+      id: java
       uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
       with:
         distribution: 'temurin'
         java-version: '17'
         cache: 'maven'
+        cache-read-only: ${{ inputs.cache-read-only }}
 
     # Retry Maven Central 429s for ~3.5 min instead of the default ~30 s (Maven 3.9 property names).
     - name: Configure Maven retries
