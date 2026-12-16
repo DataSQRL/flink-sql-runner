@@ -113,6 +113,12 @@ jobs:
       packages: read
 
     steps:
+      - name: Pull the test container images in the background
+        run: |
+          for image in postgres:18 docker.redpanda.com/redpandadata/redpanda:v23.1.2; do
+            nohup docker pull -q "$image" > /dev/null 2>&1 &
+          done
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
