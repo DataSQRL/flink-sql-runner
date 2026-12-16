@@ -141,6 +141,7 @@
     <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
     <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
     <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
+    <shard4j.version>0.8.2</shard4j.version>
     <spotless-maven-plugin>3.1.0</spotless-maven-plugin>
     <sundr-maven-plugin.version>0.400.1</sundr-maven-plugin.version>
   </properties>
@@ -854,6 +855,39 @@
         <skipTests>true</skipTests>
         <skipITs>true</skipITs>
       </properties>
+    </profile>
+
+    <profile>
+      <!-- CI shards the integration tests through a shard4j coordinator, one session per module -->
+      <id>coordinator</id>
+      <dependencies>
+        <dependency>
+          <groupId>com.marvinformatics</groupId>
+          <artifactId>shard4j-engine</artifactId>
+          <version>${shard4j.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <forkCount>1</forkCount>
+              <excludeJUnit5Engines>
+                <engine>junit-jupiter</engine>
+              </excludeJUnit5Engines>
+              <rerunFailingTestsCount>0</rerunFailingTestsCount>
+              <skipAfterFailureCount>0</skipAfterFailureCount>
+              <systemPropertyVariables>
+                <shard.enabled>true</shard.enabled>
+                <shard.session.id>${env.SHARD_SESSION_ID}-${project.artifactId}</shard.session.id>
+              </systemPropertyVariables>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
     </profile>
   </profiles>
 </project>

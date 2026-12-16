@@ -30,6 +30,8 @@ jobs:
     outputs:
       project-version: ${{ steps.version.outputs.project_version }}
       flink-version-label: ${{ steps.version.outputs.flink_version_label }}
+      shards: ${{ steps.shards.outputs.shards }}
+      shard-session-id: ${{ steps.shards.outputs.session_id }}
 
     steps:
       - name: Checkout code
@@ -45,7 +47,7 @@ jobs:
       - name: Download dependencies
         if: steps.jdk.outputs.cache-hit != 'true'
         run: |
-          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline de.qaware.maven:go-offline-maven-plugin:1.2.8:resolve-dependencies
+          mvn -B -Pcoordinator org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline de.qaware.maven:go-offline-maven-plugin:1.2.8:resolve-dependencies
           mvn -B -f flink-sql-runner/pom.xml org.apache.maven.plugins:maven-resources-plugin:3.3.1:resources
           mvn -B validate
 
@@ -60,6 +62,19 @@ jobs:
             echo "project_version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)" >> $GITHUB_OUTPUT
           fi
           echo "flink_version_label=$(mvn help:evaluate -Dexpression=flink.version.label -q -DforceStdout)" >> $GITHUB_OUTPUT
+
+      # Forks and Dependabot get no secrets, so they run the integration tests unsharded.
+      - name: Plan the integration test shards
+        id: shards
+        env:
+          SHARD_COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
+        run: |
+          echo "session_id=$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
+          if [[ -n "$SHARD_COORDINATOR_URL" ]]; then
+            echo "shards=[1,2,3]" >> "$GITHUB_OUTPUT"
+          else
+            echo "shards=[1]" >> "$GITHUB_OUTPUT"
+          fi
 
   unit-test:
     runs-on: ubuntu-latest
@@ -83,15 +98,24 @@ jobs:
         run: mvn -B test
 
   integration-test:
+    name: integration-test (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     needs: [ cache-dependencies, base-image ]
     timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.cache-dependencies.outputs.shards) }}
 
     permissions:
       contents: read
       packages: read
 
     steps:
+      - name: Record the shard deadline
+        run: echo "SHARD_DEADLINE=$(date -u -d '+25 minutes' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -106,11 +130,43 @@ jobs:
         run: docker pull "$BASE_IMAGE" && docker tag "$BASE_IMAGE" flink-sql-runner-base
 
       - name: Run integration tests
-        run: mvn -B install -Dtest=skip -Ddocker.base.skip=true
+        env:
+          SHARD_COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
+          SHARD_COORDINATOR_SECRET: ${{ secrets.CI_COORDINATOR_TOKEN }}
+          SHARD_SESSION_ID: ${{ needs.cache-dependencies.outputs.shard-session-id }}
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+          SHARD_ATTEMPT: ${{ github.run_attempt }}
+          SHARD_METADATA_CI: github-actions
+          SHARD_METADATA_RUN_ID: ${{ github.run_id }}
+          SHARD_METADATA_SHA: ${{ github.sha }}
+        run: mvn -B install -Dtest=skip -Ddocker.base.skip=true ${SHARD_COORDINATOR_URL:+-Pcoordinator}
+
+  test-verdict:
+    runs-on: ubuntu-latest
+    needs: [ cache-dependencies, integration-test ]
+    if: always()
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check every registered test reached a verdict
+        env:
+          COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
+          COORDINATOR_TOKEN: ${{ secrets.CI_COORDINATOR_TOKEN }}
+          SESSION_ID: ${{ needs.cache-dependencies.outputs.shard-session-id }}
+        run: .github/scripts/test-verdict.sh
 
   maven-deploy:
     runs-on: ubuntu-latest
-    needs: [ unit-test, integration-test, cache-dependencies ]
+    needs: [ unit-test, integration-test, test-verdict, cache-dependencies ]
     if: |
       (github.event_name == 'release' && github.event.action == 'created') ||
       (github.event_name == 'push' && github.ref_name == 'main')
@@ -269,7 +325,7 @@ jobs:
 
   build-and-push-docker-image:
     runs-on: ubuntu-latest
-    needs: [ unit-test, integration-test, cache-dependencies, base-image ]
+    needs: [ unit-test, integration-test, test-verdict, cache-dependencies, base-image ]
     timeout-minutes: 30
 
     permissions:
@@ -372,7 +428,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [ unit-test, integration-test ]
+    needs: [ unit-test, integration-test, test-verdict ]
     if: always()
     steps:
       - name: Check test results
