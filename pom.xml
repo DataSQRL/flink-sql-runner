@@ -87,6 +87,7 @@
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
     <docker.skip>${fast}</docker.skip>
+    <docker.base.skip>${docker.skip}</docker.base.skip>
 
     <!-- Flink versions -->
     <flink.version>2.3.1</flink.version>

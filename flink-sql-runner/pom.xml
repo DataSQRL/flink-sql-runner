@@ -545,7 +545,7 @@
             <configuration>
               <workingDirectory>${project.build.directory}</workingDirectory>
               <executable>docker</executable>
-              <skip>${docker.skip}</skip>
+              <skip>${docker.base.skip}</skip>
               <arguments>
                 <argument>build</argument>
                 <argument>--file</argument>

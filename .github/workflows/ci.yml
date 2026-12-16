@@ -82,7 +82,7 @@ jobs:
 
   integration-test:
     runs-on: ubuntu-latest
-    needs: cache-dependencies
+    needs: [ cache-dependencies, base-image ]
     timeout-minutes: 30
 
     permissions:
@@ -98,8 +98,13 @@ jobs:
       - name: Setup JDK
         uses: ./.github/actions/setup-jdk
 
+      - name: Pull the base image
+        env:
+          BASE_IMAGE: ${{ needs.base-image.outputs.image }}
+        run: docker pull "$BASE_IMAGE" && docker tag "$BASE_IMAGE" flink-sql-runner-base
+
       - name: Run integration tests
-        run: mvn -B install -Dtest=skip
+        run: mvn -B install -Dtest=skip -Ddocker.base.skip=true
 
   maven-deploy:
     runs-on: ubuntu-latest
