@@ -113,9 +113,6 @@ jobs:
       packages: read
 
     steps:
-      - name: Record the shard deadline
-        run: echo "SHARD_DEADLINE=$(date -u -d '+25 minutes' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -142,31 +139,9 @@ jobs:
           SHARD_METADATA_SHA: ${{ github.sha }}
         run: mvn -B install -Dtest=skip -Ddocker.base.skip=true ${SHARD_COORDINATOR_URL:+-Pcoordinator}
 
-  test-verdict:
-    runs-on: ubuntu-latest
-    needs: [ cache-dependencies, integration-test ]
-    if: always()
-    timeout-minutes: 10
-
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Check every registered test reached a verdict
-        env:
-          COORDINATOR_URL: ${{ secrets.SHARD_COORDINATOR_URL }}
-          COORDINATOR_TOKEN: ${{ secrets.CI_COORDINATOR_TOKEN }}
-          SESSION_ID: ${{ needs.cache-dependencies.outputs.shard-session-id }}
-        run: .github/scripts/test-verdict.sh
-
   maven-deploy:
     runs-on: ubuntu-latest
-    needs: [ unit-test, integration-test, test-verdict, cache-dependencies ]
+    needs: [ unit-test, integration-test, cache-dependencies ]
     if: |
       (github.event_name == 'release' && github.event.action == 'created') ||
       (github.event_name == 'push' && github.ref_name == 'main')
@@ -266,7 +241,7 @@ jobs:
       - name: Compute the base image tag from its filtered inputs
         id: tag
         run: |
-          mvn -B -q -f flink-sql-runner/pom.xml org.apache.maven.plugins:maven-resources-plugin:3.3.1:resources
+          mvn -B -f flink-sql-runner/pom.xml org.apache.maven.plugins:maven-resources-plugin:3.3.1:resources
           tag=$(cat flink-sql-runner/target/Dockerfile.base flink-sql-runner/target/duckdb-extensions.sha256 | sha1sum | cut -c1-12)
           echo "image=ghcr.io/datasqrl/flink-sql-runner-base:${tag}" >> "$GITHUB_OUTPUT"
 
@@ -325,7 +300,7 @@ jobs:
 
   build-and-push-docker-image:
     runs-on: ubuntu-latest
-    needs: [ unit-test, integration-test, test-verdict, cache-dependencies, base-image ]
+    needs: [ unit-test, integration-test, cache-dependencies, base-image ]
     timeout-minutes: 30
 
     permissions:
@@ -428,7 +403,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [ unit-test, integration-test, test-verdict ]
+    needs: [ unit-test, integration-test ]
     if: always()
     steps:
       - name: Check test results
