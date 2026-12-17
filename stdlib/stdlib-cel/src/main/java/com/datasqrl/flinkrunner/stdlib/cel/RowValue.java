@@ -15,12 +15,8 @@
  */
 package com.datasqrl.flinkrunner.stdlib.cel;
 
-import com.google.protobuf.MessageLite;
-import com.google.protobuf.NullValue;
 import dev.cel.common.types.CelType;
-import dev.cel.common.values.BaseProtoCelValueConverter;
-import dev.cel.common.values.CelValue;
-import dev.cel.common.values.StringValue;
+import dev.cel.common.values.NullValue;
 import dev.cel.common.values.StructValue;
 import java.util.Map;
 import java.util.Objects;
@@ -34,20 +30,10 @@ import java.util.Optional;
  * it is true for a NULL field. Here a NULL field is not set: {@code has(address.city)} is false,
  * and {@code address.city} gives null, so {@code address.city == null} is true.
  *
- * <p>The runtime reads the fields through this class only with {@code enableCelValue} in the CEL
- * options.
+ * <p>{@link #value()} is the struct itself: the runtime unwraps a CEL value to its {@code value()},
+ * and only a {@link dev.cel.common.values.SelectableValue} keeps the struct semantics above.
  */
-final class RowValue extends StructValue<StringValue> {
-
-  /** Converts a field value to a CEL value. The field values are never protobuf messages. */
-  private static final BaseProtoCelValueConverter FIELD_VALUE_CONVERTER =
-      new BaseProtoCelValueConverter() {
-        @Override
-        public CelValue fromProtoMessageToCelValue(MessageLite message) {
-          throw new UnsupportedOperationException(
-              "A ROW field holds no protobuf message, but got " + message.getClass().getName());
-        }
-      };
+final class RowValue extends StructValue<String, RowValue> {
 
   private final CelType structType;
 
@@ -65,7 +51,7 @@ final class RowValue extends StructValue<StringValue> {
   }
 
   @Override
-  public Object value() {
+  public RowValue value() {
     return this;
   }
 
@@ -80,17 +66,14 @@ final class RowValue extends StructValue<StringValue> {
   }
 
   @Override
-  public CelValue select(StringValue fieldName) {
-    var celField = celFields.get(fieldName.value());
-    return FIELD_VALUE_CONVERTER.fromJavaObjectToCelValue(
-        celField == null ? NullValue.NULL_VALUE : celField);
+  public Object select(String fieldName) {
+    var celField = celFields.get(fieldName);
+    return celField == null ? NullValue.NULL_VALUE : celField;
   }
 
   @Override
-  public Optional<CelValue> find(StringValue fieldName) {
-    return celFields.get(fieldName.value()) == null
-        ? Optional.empty()
-        : Optional.of(select(fieldName));
+  public Optional<Object> find(String fieldName) {
+    return Optional.ofNullable(celFields.get(fieldName));
   }
 
   @Override

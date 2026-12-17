@@ -106,6 +106,8 @@ class PolicyEvaluatorTest {
           amount > 100.5 && amount < 200                          | true
           "eu" in tags                                            | true
           tags.exists(tag, tag.startsWith("la"))                  | true
+          tags.exists_one(tag, tag.size() == 2)                   | true
+          tags.existsOne(tag, tag.size() > 1)                     | false
           address.city == "Berlin"                                | true
           event_time > timestamp("2026-01-01T00:00:00Z")          | true
           event_time - duration("1h") > timestamp("2026-01-01T10:30:00Z") | true

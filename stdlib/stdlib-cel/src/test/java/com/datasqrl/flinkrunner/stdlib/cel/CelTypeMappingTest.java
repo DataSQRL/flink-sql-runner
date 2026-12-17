@@ -17,15 +17,14 @@ package com.datasqrl.flinkrunner.stdlib.cel;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.google.protobuf.ByteString;
-import com.google.protobuf.NullValue;
-import com.google.protobuf.Timestamp;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.ListType;
 import dev.cel.common.types.MapType;
 import dev.cel.common.types.NullableType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.common.types.StructType;
+import dev.cel.common.values.CelByteString;
+import dev.cel.common.values.NullValue;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
@@ -192,12 +191,12 @@ class CelTypeMappingTest {
     assertThat(CelTypeMapping.celValue(new BigDecimal("12.25"), notNull(DataTypes.DECIMAL(12, 2))))
         .isEqualTo(12.25);
     assertThat(CelTypeMapping.celValue(new byte[] {'a', 'b'}, notNull(DataTypes.BYTES())))
-        .isEqualTo(ByteString.copyFromUtf8("ab"));
+        .isEqualTo(CelByteString.copyFromUtf8("ab"));
   }
 
   @Test
-  void givenTimestamps_whenConverted_thenValuesAreProtobufTimestampsInUtc() {
-    var expected = Timestamp.newBuilder().setSeconds(1767225600L).setNanos(5_000_000).build();
+  void givenTimestamps_whenConverted_thenValuesAreInstantsInUtc() {
+    var expected = Instant.parse("2026-01-01T00:00:00.005Z");
     assertThat(
             CelTypeMapping.celValue(
                 Instant.parse("2026-01-01T00:00:00.005Z"), notNull(DataTypes.TIMESTAMP_LTZ(3))))
@@ -210,34 +209,21 @@ class CelTypeMappingTest {
 
   @Test
   void givenDate_whenConverted_thenValueIsATimestampAtMidnightUtc() {
-    var midnightUtc = Timestamp.newBuilder().setSeconds(1746057600L).build();
+    var midnightUtc = Instant.parse("2025-05-01T00:00:00Z");
 
     assertThat(CelTypeMapping.celValue(LocalDate.parse("2025-05-01"), notNull(DataTypes.DATE())))
         .isEqualTo(midnightUtc);
   }
 
   @Test
-  void givenDayTimeInterval_whenConverted_thenValueIsAProtobufDuration() {
-    var twoHoursAndAHalfSecond =
-        com.google.protobuf.Duration.newBuilder().setSeconds(7200L).setNanos(500_000_000).build();
+  void givenDayTimeInterval_whenConverted_thenValueIsTheSameJavaDuration() {
+    var twoHoursAndAHalfSecond = Duration.ofHours(2).plusMillis(500);
 
     assertThat(
             CelTypeMapping.celValue(
-                Duration.ofHours(2).plusMillis(500),
+                twoHoursAndAHalfSecond,
                 notNull(DataTypes.INTERVAL(DataTypes.DAY(), DataTypes.SECOND(3)))))
         .isEqualTo(twoHoursAndAHalfSecond);
-  }
-
-  @Test
-  void givenNegativeIntervalWithFractionalSecond_whenConverted_thenBothFieldsAreNegative() {
-    var minusOneAndAHalfSecond =
-        com.google.protobuf.Duration.newBuilder().setSeconds(-1L).setNanos(-500_000_000).build();
-
-    assertThat(
-            CelTypeMapping.celValue(
-                Duration.ofMillis(-1500),
-                notNull(DataTypes.INTERVAL(DataTypes.DAY(), DataTypes.SECOND(3)))))
-        .isEqualTo(minusOneAndAHalfSecond);
   }
 
   @Test

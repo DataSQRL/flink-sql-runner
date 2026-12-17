@@ -16,11 +16,11 @@
 package com.datasqrl.flinkrunner.stdlib.cel;
 
 import com.datasqrl.flinkrunner.stdlib.cel.CelEvaluatePlan.PolicyVariable;
-import com.google.protobuf.NullValue;
 import dev.cel.common.CelOptions;
 import dev.cel.common.CelValidationException;
 import dev.cel.common.ast.CelExpr.ExprKind;
 import dev.cel.common.types.CelType;
+import dev.cel.common.values.NullValue;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerBuilder;
 import dev.cel.compiler.CelCompilerFactory;
@@ -67,17 +67,12 @@ final class PolicyEvaluator {
   static final int MAX_COMPREHENSION_ITERATIONS = 100_000;
 
   /**
-   * Lets an int column and a double literal, or the reverse, compare with each other. Without it,
-   * {@code amount >= 100} fails for a DOUBLE column, because {@code 100} is a CEL int. Also limits
-   * the macro iterations to {@link #MAX_COMPREHENSION_ITERATIONS}, and lets the runtime read a ROW
-   * value as a struct, see {@link RowValue}.
+   * Limits the macro iterations to {@link #MAX_COMPREHENSION_ITERATIONS}. CEL always lets an int
+   * and a double compare with each other, so {@code amount >= 100} works for a DOUBLE column,
+   * although {@code 100} is a CEL int.
    */
   private static final CelOptions CEL_OPTIONS =
-      CelOptions.current()
-          .enableHeterogeneousNumericComparisons(true)
-          .enableCelValue(true)
-          .comprehensionMaxIterations(MAX_COMPREHENSION_ITERATIONS)
-          .build();
+      CelOptions.current().comprehensionMaxIterations(MAX_COMPREHENSION_ITERATIONS).build();
 
   /** Finds the names in a CEL compile error such as "undeclared reference to 'opens_at'". */
   private static final Pattern UNDECLARED_REFERENCE =
@@ -138,7 +133,9 @@ final class PolicyEvaluator {
         compilerBuilder
             .setTypeProvider(CelTypeMapping.structTypeProvider(variableCelTypes))
             .build();
-    this.runtime = CelRuntimeFactory.standardCelRuntimeBuilder().setOptions(CEL_OPTIONS).build();
+    // The planner runtime, not the legacy one: only the planner reads a ROW value as a struct, see
+    // RowValue.
+    this.runtime = CelRuntimeFactory.plannerRuntimeBuilder().setOptions(CEL_OPTIONS).build();
     this.compiledPolicies =
         new LinkedHashMap<>(16, 0.75f, true) {
           @Override
