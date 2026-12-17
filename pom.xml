@@ -100,7 +100,7 @@
     <!-- Dependency versions -->
     <assertj.version>3.27.7</assertj.version>
     <auto.service.version>1.1.1</auto.service.version>
-    <awaitility.version>4.3.0</awaitility.version>
+    <awaitility.version>4.4.0</awaitility.version>
     <!-- AWS SDK must be kept in sync with the version defined in "iceberg-aws-bundle" -->
     <awssdk.version>2.54.17</awssdk.version>
     <aws-msk-iam-auth.version>2.4.0</aws-msk-iam-auth.version>
