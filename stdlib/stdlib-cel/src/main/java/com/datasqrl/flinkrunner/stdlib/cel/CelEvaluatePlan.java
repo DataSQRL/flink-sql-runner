@@ -139,6 +139,7 @@ public class CelEvaluatePlan implements Serializable {
     }
 
     checkOutputNames(inputType);
+    checkNoProcessingTime(inputType);
     var policyColumnIndex = policyColumnIndex(callContext, inputType);
     checkOnTime(callContext, inputType);
 
@@ -287,6 +288,30 @@ public class CelEvaluatePlan implements Serializable {
   }
 
   /**
+   * The framework gives the function no value for a processing-time attribute, so the function
+   * cannot copy such a column into the output. Without this check, the job fails at its first row,
+   * because the output column is NOT NULL.
+   */
+  private static void checkNoProcessingTime(RowType inputType) {
+    var processingTimeColumn =
+        inputType.getFields().stream()
+            .filter(field -> LogicalTypeChecks.isProctimeAttribute(field.getType()))
+            .findFirst();
+    if (processingTimeColumn.isPresent()) {
+      throw new ValidationException(
+          "`input => TABLE ...`: the column '%1$s' is a processing-time attribute, which cel_evaluate cannot copy into the output. Cast it before cel_evaluate, for example CAST(%1$s AS %2$s)."
+              .formatted(
+                  processingTimeColumn.get().getName(),
+                  regularTimestampType(processingTimeColumn.get()).asSummaryString()));
+    }
+  }
+
+  /** The type of a time attribute column as a nullable regular timestamp, for a CAST. */
+  private static LogicalType regularTimestampType(RowType.RowField timeAttributeColumn) {
+    return LogicalTypeUtils.removeTimeAttributes(timeAttributeColumn.getType()).copy(true);
+  }
+
+  /**
    * Ensures event time is not silently dropped. The framework's {@code on_time} argument is only
    * visible during planning, when the call still carries the system arguments.
    *
@@ -315,11 +340,10 @@ public class CelEvaluatePlan implements Serializable {
             .orElse(List.of());
     if (rowtimeColumns.stream().map(RowType.RowField::getName).noneMatch(onTimeColumns::contains)) {
       var rowtimeColumn = rowtimeColumns.get(0);
-      var regularTimestampType =
-          LogicalTypeUtils.removeTimeAttributes(rowtimeColumn.getType()).copy(true);
       throw new ValidationException(
           "`on_time`: the input has the event-time attribute '%1$s', so `on_time => DESCRIPTOR(%1$s)` must be supplied. Otherwise event time would be dropped. If the input is not insert-only, `on_time` is not available: cast the column instead, for example CAST(%1$s AS %2$s)."
-              .formatted(rowtimeColumn.getName(), regularTimestampType.asSummaryString()));
+              .formatted(
+                  rowtimeColumn.getName(), regularTimestampType(rowtimeColumn).asSummaryString()));
     }
   }
 }

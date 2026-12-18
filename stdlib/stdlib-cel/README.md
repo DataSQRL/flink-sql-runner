@@ -126,6 +126,7 @@ The call fails during planning when:
 - `policy` names no column, more than one column, a missing column, or a column that is not a string.
 - `output_type` is not a string literal, not a valid Flink type, or a type that a policy cannot return.
 - The input already has a column named `cel_output` or `cel_error`.
+- The input has a processing-time attribute, for example `PROCTIME()`. Cast the column before `cel_evaluate`, for example `CAST(processed_at AS TIMESTAMP_LTZ(3))`.
 - The input has an event-time attribute and `on_time` does not name it.
 - `on_time` is given and the input is not insert-only.
 

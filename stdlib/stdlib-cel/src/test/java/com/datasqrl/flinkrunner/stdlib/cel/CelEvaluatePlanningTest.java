@@ -312,6 +312,44 @@ class CelEvaluatePlanningTest {
     assertThat(functionChangelogMode("latest_reading_without_time")).isEqualTo("[I,UB,UA,D]");
   }
 
+  @Test
+  void givenInputWithProcessingTime_whenPlanned_thenTheErrorNamesTheCast() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_processing_time AS
+        SELECT device, temp, PROCTIME() AS processed_at, 'temp > 80' AS policy
+        FROM readings_without_time""");
+
+    assertThatThrownBy(
+            () ->
+                schema(
+                    "input => TABLE readings_with_processing_time, policy => DESCRIPTOR(policy)"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains(
+                        "`input => TABLE ...`: the column 'processed_at' is a processing-time"
+                            + " attribute, which cel_evaluate cannot copy into the output. Cast it"
+                            + " before cel_evaluate, for example CAST(processed_at AS"
+                            + " TIMESTAMP_LTZ(3))."));
+  }
+
+  @Test
+  void givenInputWithCastProcessingTime_whenPlanned_thenTheColumnIsARegularTimestamp() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_cast_processing_time AS
+        SELECT device, temp, CAST(PROCTIME() AS TIMESTAMP_LTZ(3)) AS processed_at,
+               'temp > 80' AS policy
+        FROM readings_without_time""");
+
+    var schema =
+        schema("input => TABLE readings_with_cast_processing_time, policy => DESCRIPTOR(policy)");
+
+    assertThat(schema.getColumn("processed_at").orElseThrow().getDataType().toString())
+        .isEqualTo("TIMESTAMP_LTZ(3) NOT NULL");
+  }
+
   /**
    * The changelog mode of the cel_evaluate operator in the optimized plan of a call on the view.
    */
