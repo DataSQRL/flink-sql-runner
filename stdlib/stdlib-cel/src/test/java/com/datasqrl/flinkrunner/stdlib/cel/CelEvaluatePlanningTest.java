@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.ExplainDetail;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ResolvedSchema;
@@ -66,6 +67,18 @@ class CelEvaluatePlanningTest {
         CREATE TEMPORARY VIEW readings_without_time AS
         SELECT device, temp, CAST(event_time AS TIMESTAMP_LTZ(3)) AS ts, 'temp > 80' AS policy
         FROM readings""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW max_temp_by_device AS
+        SELECT device, MAX(temp) AS temp, 'temp > 80' AS policy
+        FROM readings_without_time GROUP BY device""");
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW latest_reading_by_device AS
+        SELECT device, temp, event_time, 'temp > 80' AS policy FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY device ORDER BY event_time DESC) AS row_num
+          FROM readings)
+        WHERE row_num = 1""");
   }
 
   private ResolvedSchema schema(String arguments) {
@@ -101,6 +114,8 @@ class CelEvaluatePlanningTest {
     var rowtime = schema.getColumn("rowtime").orElseThrow();
     assertThat(LogicalTypeChecks.isRowtimeAttribute(rowtime.getDataType().getLogicalType()))
         .isTrue();
+    var eventTime = schema.getColumn("event_time").orElseThrow();
+    assertThat(eventTime.getDataType().toString()).isEqualTo("TIMESTAMP_LTZ(3)");
   }
 
   @ParameterizedTest(name = "{0}")
@@ -246,19 +261,112 @@ class CelEvaluatePlanningTest {
   }
 
   @Test
-  void givenUpdatingInput_whenPlanned_thenValidationFails() {
-    tEnv.executeSql(
-        """
-        CREATE TEMPORARY VIEW updating AS
-        SELECT device, LAST_VALUE(policy) AS policy, MAX(temp) AS temp
-        FROM readings_without_time GROUP BY device""");
+  void givenInsertOnlyInput_whenPlanned_thenOutputIsInsertOnly() {
+    assertThat(functionChangelogMode("readings_without_time")).isEqualTo("[I]");
+  }
 
+  @Test
+  void givenInputThatChanges_whenPlanned_thenOutputIsARetractionChangelogWithTheInputColumns() {
+    var schema = schema("input => TABLE max_temp_by_device, policy => DESCRIPTOR(policy)");
+
+    assertThat(functionChangelogMode("max_temp_by_device")).isEqualTo("[I,UB,UA,D]");
+    assertThat(schema.getColumnNames())
+        .containsExactly("device", "temp", "policy", "cel_output", "cel_error");
+  }
+
+  @Test
+  void givenInputThatChangesWithEventTime_whenOnTimeIsOmitted_thenTheErrorNamesTheCast() {
+    assertThatThrownBy(
+            () -> schema("input => TABLE latest_reading_by_device, policy => DESCRIPTOR(policy)"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains(
+                        "If the input is not insert-only, `on_time` is not available: cast the"
+                            + " column instead, for example CAST(event_time AS TIMESTAMP_LTZ(3))."));
+  }
+
+  @Test
+  void givenInputThatChangesWithEventTime_whenOnTimeIsGiven_thenTheFrameworkRejectsIt() {
     assertThatThrownBy(
             () ->
                 tEnv.explainSql(
-                    "SELECT * FROM cel_evaluate(input => TABLE updating, "
-                        + "policy => DESCRIPTOR(policy))"))
-        .satisfies(error -> assertThat(stackTrace(error)).containsIgnoringCase("update"));
+                    "SELECT * FROM cel_evaluate(input => TABLE latest_reading_by_device,"
+                        + " policy => DESCRIPTOR(policy), on_time => DESCRIPTOR(event_time))"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains(
+                        "Time operations using the `on_time` argument are currently not"
+                            + " supported for PTFs that consume or produce updates."));
+  }
+
+  @Test
+  void givenInputThatChangesWithCastEventTime_whenPlanned_thenOutputIsARetractionChangelog() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW latest_reading_without_time AS
+        SELECT device, temp, CAST(event_time AS TIMESTAMP_LTZ(3)) AS event_time, policy
+        FROM latest_reading_by_device""");
+
+    assertThat(functionChangelogMode("latest_reading_without_time")).isEqualTo("[I,UB,UA,D]");
+  }
+
+  @Test
+  void givenInputWithProcessingTime_whenPlanned_thenTheErrorNamesTheCast() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_processing_time AS
+        SELECT device, temp, PROCTIME() AS processed_at, 'temp > 80' AS policy
+        FROM readings_without_time""");
+
+    assertThatThrownBy(
+            () ->
+                schema(
+                    "input => TABLE readings_with_processing_time, policy => DESCRIPTOR(policy)"))
+        .satisfies(
+            error ->
+                assertThat(stackTrace(error))
+                    .contains(
+                        "`input => TABLE ...`: the column 'processed_at' is a processing-time"
+                            + " attribute, which cel_evaluate cannot copy into the output. Cast it"
+                            + " before cel_evaluate, for example CAST(processed_at AS"
+                            + " TIMESTAMP_LTZ(3))."));
+  }
+
+  @Test
+  void givenInputWithCastProcessingTime_whenPlanned_thenTheColumnIsARegularTimestamp() {
+    tEnv.executeSql(
+        """
+        CREATE TEMPORARY VIEW readings_with_cast_processing_time AS
+        SELECT device, temp, CAST(PROCTIME() AS TIMESTAMP_LTZ(3)) AS processed_at,
+               'temp > 80' AS policy
+        FROM readings_without_time""");
+
+    var schema =
+        schema("input => TABLE readings_with_cast_processing_time, policy => DESCRIPTOR(policy)");
+
+    assertThat(schema.getColumn("processed_at").orElseThrow().getDataType().toString())
+        .isEqualTo("TIMESTAMP_LTZ(3) NOT NULL");
+  }
+
+  /**
+   * The changelog mode of the cel_evaluate operator in the optimized plan of a call on the view.
+   */
+  private String functionChangelogMode(String viewName) {
+    var plan =
+        tEnv.explainSql(
+            "SELECT * FROM cel_evaluate(input => TABLE "
+                + viewName
+                + ", policy => DESCRIPTOR(policy))",
+            ExplainDetail.CHANGELOG_MODE);
+    var physicalPlan = plan.substring(plan.indexOf("== Optimized Physical Plan =="));
+    var functionLine =
+        physicalPlan.lines().filter(line -> line.startsWith("ProcessTableFunction(")).findFirst();
+    assertThat(functionLine).isPresent();
+    var changelogModeStart =
+        functionLine.get().lastIndexOf("changelogMode=") + "changelogMode=".length();
+    return functionLine.get().substring(changelogModeStart, functionLine.get().lastIndexOf(')'));
   }
 
   private static String stackTrace(Throwable error) {
