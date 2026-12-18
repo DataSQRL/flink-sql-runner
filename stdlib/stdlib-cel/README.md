@@ -18,7 +18,7 @@ ReadingResult := SELECT device, event_time, cel_output, cel_error
   FROM cel_evaluate(
     input   => TABLE ReadingsWithPolicy,
     policy  => DESCRIPTOR(policy),       -- exactly one STRING column
-    on_time => DESCRIPTOR(event_time));  -- required if the input has an event-time attribute
+    on_time => DESCRIPTOR(event_time));  -- required if the input has an event-time attribute, only for an insert-only input
 ```
 
 With the policy `temp > 75 && status == "ACTIVE"`, a reading with `temp = 78` and `status = 'ACTIVE'` gives `cel_output = true`.
@@ -99,6 +99,26 @@ The output contains all input columns, followed by these appended columns, follo
 
 A failed policy never fails the job. Filter or alert on `cel_error IS NOT NULL` to find bad policies.
 
+## Input that changes
+
+The input can also be a table that changes, such as an aggregate or a CDC table. Each output row then has the change kind of its input row, so the output holds the policy result of the current rows. An insert-only input gives an insert-only output.
+
+For example, a CDC table holds the stock of each product, and the policy `stock < reorder_level` marks the products to reorder. The stock of P1 falls from 40 to 5, and P2 is deleted:
+
+| Input change | Output change |
+|---|---|
+| `+I (P1, 40, 10)` | `+I (P1, 40, 10, cel_output = false)` |
+| `+I (P2, 30, 10)` | `+I (P2, 30, 10, cel_output = false)` |
+| `-U (P1, 40, 10)` | `-U (P1, 40, 10, cel_output = false)` |
+| `+U (P1, 5, 10)` | `+U (P1, 5, 10, cel_output = true)` |
+| `-D (P2, 30, 10)` | `-D (P2, 30, 10, cel_output = false)` |
+
+The final result holds one row: P1 with `cel_output = true`.
+
+- The output shows each update as a remove row and an add row. The framework adds the remove rows when the input is an upsert table.
+- Each output row that removes a row matches the earlier output row exactly. A delete that carries only the key enters the function with all its columns.
+- `on_time` is only available for an insert-only input. If an input that changes has an event-time attribute, cast the column to a regular timestamp before `cel_evaluate`, for example `CAST(event_time AS TIMESTAMP_LTZ(3))`.
+
 ## Planning errors
 
 The call fails during planning when:
@@ -106,8 +126,8 @@ The call fails during planning when:
 - `policy` names no column, more than one column, a missing column, or a column that is not a string.
 - `output_type` is not a string literal, not a valid Flink type, or a type that a policy cannot return.
 - The input already has a column named `cel_output` or `cel_error`.
-- The input is not insert-only.
 - The input has an event-time attribute and `on_time` does not name it.
+- `on_time` is given and the input is not insert-only.
 
 ## Check a policy before it is in force: `cel_check`
 
@@ -177,4 +197,5 @@ The job still starts. Only a policy that reads such a column fails, at runtime, 
 - Each policy text compiles once per parallel instance. The compiled program, or the compile error, is cached for the 1000 most recently used policies.
 - One evaluation runs at most 100,000 macro iterations (`all`, `exists`, `map`, `filter`). Nested macros multiply their iterations. A policy that needs more fails with `Iteration budget exceeded` in `cel_error`, so it cannot block the job.
 - The input has row semantics, so the function does not shuffle rows by key. It keeps no state and registers no timers.
+- The function copies the input columns into each output row. An event-time attribute column becomes a regular timestamp in the output, and the framework's `rowtime` column carries the event time.
 - CEL and its dependencies (Guava, Protobuf, ANTLR, RE2/J) are shaded and relocated into this module's JAR, so they cannot conflict with other versions on the classpath.

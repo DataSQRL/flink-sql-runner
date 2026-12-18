@@ -15,8 +15,10 @@
  */
 package com.datasqrl.flinkrunner.stdlib.cel;
 
-import static org.apache.flink.table.types.inference.StaticArgumentTrait.PASS_COLUMNS_THROUGH;
+import static org.apache.flink.table.types.inference.StaticArgumentTrait.REQUIRE_FULL_DELETE;
+import static org.apache.flink.table.types.inference.StaticArgumentTrait.REQUIRE_UPDATE_BEFORE;
 import static org.apache.flink.table.types.inference.StaticArgumentTrait.ROW_SEMANTIC_TABLE;
+import static org.apache.flink.table.types.inference.StaticArgumentTrait.SUPPORT_UPDATES;
 
 import com.google.auto.service.AutoService;
 import java.io.IOException;
@@ -30,6 +32,8 @@ import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.catalog.DataTypeFactory;
+import org.apache.flink.table.connector.ChangelogMode;
+import org.apache.flink.table.functions.ChangelogFunction;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.ProcessTableFunction;
 import org.apache.flink.table.functions.SpecializedFunction;
@@ -38,6 +42,7 @@ import org.apache.flink.table.types.inference.StaticArgument;
 import org.apache.flink.table.types.inference.TypeInference;
 import org.apache.flink.types.ColumnList;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 
 /**
  * Evaluates the CEL policy of each row against the same row and appends the result.
@@ -70,12 +75,21 @@ import org.apache.flink.types.Row;
  * stateless and time-transparent: it emits exactly one row per input row, never registers timers
  * and never reads the clock, so event time passes through the framework's {@code on_time} / {@code
  * rowtime} mechanism unchanged.
+ *
+ * <p>The input can also be a table that changes, for example an aggregate or a CDC table. Each
+ * output row then has the change kind of its input row, so the output is a retraction changelog
+ * that holds the policy result of the current rows. An insert-only input gives an insert-only
+ * output. The framework allows {@code on_time} only for an insert-only input.
  */
 @Slf4j
 @AutoService(ProcessTableFunction.class)
-public class cel_evaluate extends ProcessTableFunction<Row> implements SpecializedFunction {
+public class cel_evaluate extends ProcessTableFunction<Row>
+    implements SpecializedFunction, ChangelogFunction {
 
   private static final long serialVersionUID = 1L;
+
+  /** The position of the {@code input} table argument in the call. */
+  private static final int INPUT_TABLE_POSITION = 0;
 
   /** The warnings about unreadable columns that this JVM already logged. */
   private static final Set<String> LOGGED_UNREADABLE_COLUMN_WARNINGS =
@@ -101,12 +115,28 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
     this.plan = plan;
   }
 
+  /**
+   * The function copies the input columns into each output row itself. The framework passes columns
+   * through only for an insert-only function, and this function also emits updates and deletes.
+   *
+   * <p>A function with row semantics cannot emit upserts, because it has no key. So the input must
+   * show each update as an {@code UPDATE_BEFORE} and {@code UPDATE_AFTER} pair, and each delete
+   * with all its columns. Then each output row that removes a row matches the earlier output row
+   * exactly.
+   */
   @Override
   public TypeInference getTypeInference(DataTypeFactory typeFactory) {
     return TypeInference.newBuilder()
         .staticArguments(
             StaticArgument.table(
-                "input", Row.class, false, EnumSet.of(ROW_SEMANTIC_TABLE, PASS_COLUMNS_THROUGH)),
+                "input",
+                Row.class,
+                false,
+                EnumSet.of(
+                    ROW_SEMANTIC_TABLE,
+                    SUPPORT_UPDATES,
+                    REQUIRE_UPDATE_BEFORE,
+                    REQUIRE_FULL_DELETE)),
             StaticArgument.scalar("policy", DataTypes.DESCRIPTOR(), false),
             StaticArgument.scalar("output_type", DataTypes.STRING(), true))
         .outputTypeStrategy(
@@ -121,6 +151,17 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
   @Override
   public UserDefinedFunction specialize(SpecializedContext context) {
     return new cel_evaluate(CelEvaluatePlan.fromCallContext(context.getCallContext()));
+  }
+
+  /**
+   * An insert-only input gives an insert-only output. Any other input gives inserts, updates with
+   * their {@code UPDATE_BEFORE} rows, and deletes, each with the change kind of its input row.
+   */
+  @Override
+  public ChangelogMode getChangelogMode(ChangelogContext changelogContext) {
+    return changelogContext.getTableChangelogMode(INPUT_TABLE_POSITION).containsOnly(RowKind.INSERT)
+        ? ChangelogMode.insertOnly()
+        : ChangelogMode.all();
   }
 
   /**
@@ -177,10 +218,22 @@ public class cel_evaluate extends ProcessTableFunction<Row> implements Specializ
     collect(evaluate(input));
   }
 
+  /**
+   * Returns the input columns, followed by the policy result and the error, with the change kind of
+   * the input row.
+   */
   Row evaluate(Row input) {
     var policyText = (String) input.getField(plan.getPolicyColumnIndex());
     var policyResult = policyEvaluator.evaluate(policyText, input);
-    return Row.of(policyResult.output(), policyResult.error());
+    var outputColumnIndex = input.getArity();
+    var errorColumnIndex = outputColumnIndex + 1;
+    var output = Row.withPositions(input.getKind(), errorColumnIndex + 1);
+    for (var columnIndex = 0; columnIndex < outputColumnIndex; columnIndex++) {
+      output.setField(columnIndex, input.getField(columnIndex));
+    }
+    output.setField(outputColumnIndex, policyResult.output());
+    output.setField(errorColumnIndex, policyResult.error());
+    return output;
   }
 
   private void writeObject(ObjectOutputStream out) throws IOException {

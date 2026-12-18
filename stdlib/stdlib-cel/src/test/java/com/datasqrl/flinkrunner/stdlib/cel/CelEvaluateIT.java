@@ -32,8 +32,10 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.PlanReference;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.test.junit5.MiniClusterExtension;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,6 +68,16 @@ class CelEvaluateIT {
           Types.LOCAL_DATE,
           Types.LOCAL_TIME,
           Types.INSTANT);
+
+  private static final TypeInformation<Row> STOCK_TYPE =
+      Types.ROW_NAMED(
+          new String[] {"product_id", "stock", "reorder_level", "policy"},
+          Types.STRING,
+          Types.INT,
+          Types.INT,
+          Types.STRING);
+
+  private static final String REORDER_POLICY = "stock < reorder_level";
 
   private StreamExecutionEnvironment env;
   private StreamTableEnvironment tEnv;
@@ -100,6 +112,29 @@ class CelEvaluateIT {
             .columnByMetadata("event_time", DataTypes.TIMESTAMP_LTZ(3), "rowtime")
             .watermark("event_time", "SOURCE_WATERMARK()")
             .build());
+  }
+
+  private static Row stock(RowKind kind, String productId, Integer stock) {
+    return Row.ofKind(kind, productId, stock, 10, REORDER_POLICY);
+  }
+
+  /** The kind, the product, the stock and the policy result of each output row, in order. */
+  private List<String> evaluateStockChanges() throws Exception {
+    return collect(
+            """
+            SELECT product_id, stock, cel_output, cel_error FROM cel_evaluate(
+              input  => TABLE stock_levels,
+              policy => DESCRIPTOR(policy))""")
+        .stream()
+        .map(
+            row ->
+                "%s %s %s %s"
+                    .formatted(
+                        row.getKind().shortString(),
+                        row.getField(0),
+                        row.getField(1),
+                        row.getField(2)))
+        .toList();
   }
 
   private List<Row> collect(String query) throws Exception {
@@ -359,6 +394,52 @@ class CelEvaluateIT {
 
     assertThat(compiledPlan).contains("\"systemName\" : \"cel_evaluate\"");
     tEnv.loadPlan(PlanReference.fromJsonString(compiledPlan)).execute().await();
+  }
+
+  @Test
+  void givenTableThatChanges_whenEvaluated_thenEachOutputRowKeepsTheChangeKindOfItsInputRow()
+      throws Exception {
+    var changes =
+        env.fromData(
+            STOCK_TYPE,
+            stock(RowKind.INSERT, "P1", 40),
+            stock(RowKind.INSERT, "P2", 30),
+            stock(RowKind.UPDATE_BEFORE, "P1", 40),
+            stock(RowKind.UPDATE_AFTER, "P1", 5),
+            stock(RowKind.DELETE, "P2", 30));
+    tEnv.createTemporaryView("stock_levels", tEnv.fromChangelogStream(changes));
+
+    // P1 falls below its reorder level, and P2 leaves the table.
+    assertThat(evaluateStockChanges())
+        .containsExactly(
+            "+I P1 40 false", "+I P2 30 false", "-U P1 40 false", "+U P1 5 true", "-D P2 30 false");
+  }
+
+  @Test
+  void givenUpsertTableWithKeyOnlyDeletes_whenEvaluated_thenUpdatesAndDeletesCarryTheFullRow()
+      throws Exception {
+    var changes =
+        env.fromData(
+            STOCK_TYPE,
+            stock(RowKind.INSERT, "P1", 40),
+            stock(RowKind.UPDATE_AFTER, "P1", 5),
+            Row.ofKind(RowKind.DELETE, "P1", null, null, null));
+    tEnv.createTemporaryView(
+        "stock_levels",
+        tEnv.fromChangelogStream(
+            changes,
+            Schema.newBuilder()
+                .column("product_id", DataTypes.STRING().notNull())
+                .column("stock", DataTypes.INT())
+                .column("reorder_level", DataTypes.INT())
+                .column("policy", DataTypes.STRING())
+                .primaryKey("product_id")
+                .build(),
+            ChangelogMode.upsert(true)));
+
+    // Each row that removes a row matches the earlier output row, so a reader can retract it.
+    assertThat(evaluateStockChanges())
+        .containsExactly("+I P1 40 false", "-U P1 40 false", "+U P1 5 true", "-D P1 5 true");
   }
 
   private static void assertOutput(
