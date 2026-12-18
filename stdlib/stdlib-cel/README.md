@@ -115,7 +115,7 @@ For example, a CDC table holds the stock of each product, and the policy `stock 
 
 The final result holds one row: P1 with `cel_output = true`.
 
-- The output shows each update as a remove row and an add row. The framework adds the remove rows when the input is an upsert table.
+- The output shows each update as a remove row and an add row. For an upsert input, Flink adds a step before the function to make the remove rows. That step keeps the last row of each key in state. The function itself keeps no state.
 - Each output row that removes a row matches the earlier output row exactly. A delete that carries only the key enters the function with all its columns.
 - `on_time` is only available for an insert-only input. If an input that changes has an event-time attribute, cast the column to a regular timestamp before `cel_evaluate`, for example `CAST(event_time AS TIMESTAMP_LTZ(3))`.
 
