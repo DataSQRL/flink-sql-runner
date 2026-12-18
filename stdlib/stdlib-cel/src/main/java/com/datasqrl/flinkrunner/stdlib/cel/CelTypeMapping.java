@@ -17,19 +17,18 @@ package com.datasqrl.flinkrunner.stdlib.cel;
 
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableSet;
-import com.google.protobuf.ByteString;
-import com.google.protobuf.Duration;
-import com.google.protobuf.NullValue;
-import com.google.protobuf.Timestamp;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.CelTypeProvider;
 import dev.cel.common.types.ListType;
 import dev.cel.common.types.NullableType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.common.types.StructType;
+import dev.cel.common.values.CelByteString;
+import dev.cel.common.values.NullValue;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -349,22 +348,21 @@ final class CelTypeMapping {
       case FLOAT -> floatInRange(celResult(celValue, Double.class, outputType), outputType);
       case DOUBLE -> celResult(celValue, Double.class, outputType);
       case DECIMAL -> decimal(celResult(celValue, Double.class, outputType), outputType);
-      case BINARY, VARBINARY -> celResult(celValue, ByteString.class, outputType).toByteArray();
+      case BINARY, VARBINARY -> celResult(celValue, CelByteString.class, outputType).toByteArray();
       case TIMESTAMP_WITHOUT_TIME_ZONE ->
           LocalDateTime.ofInstant(
-              instant(
-                  celResult(celValue, Timestamp.class, outputType),
+              truncatedInstant(
+                  celResult(celValue, Instant.class, outputType),
                   ((TimestampType) outputType).getPrecision()),
               ZoneOffset.UTC);
       case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-          instant(
-              celResult(celValue, Timestamp.class, outputType),
+          truncatedInstant(
+              celResult(celValue, Instant.class, outputType),
               ((LocalZonedTimestampType) outputType).getPrecision());
-      case INTERVAL_DAY_TIME -> {
-        var celDuration = celResult(celValue, Duration.class, outputType);
-        yield javaDuration(
-            celDuration, ((DayTimeIntervalType) outputType).getFractionalPrecision());
-      }
+      case INTERVAL_DAY_TIME ->
+          truncatedDuration(
+              celResult(celValue, Duration.class, outputType),
+              ((DayTimeIntervalType) outputType).getFractionalPrecision());
       case ARRAY -> flinkArray(celResult(celValue, List.class, outputType), outputDataType);
       case MAP -> flinkMap(celResult(celValue, Map.class, outputType), outputDataType);
       default ->
@@ -389,8 +387,8 @@ final class CelTypeMapping {
           String.class, "string",
           Long.class, "int",
           Double.class, "double",
-          ByteString.class, "bytes",
-          Timestamp.class, "timestamp",
+          CelByteString.class, "bytes",
+          Instant.class, "timestamp",
           Duration.class, "duration",
           List.class, "list",
           Map.class, "map");
@@ -449,25 +447,23 @@ final class CelTypeMapping {
    * A CEL timestamp has nanoseconds. Cuts them to the precision of the output type, as a Flink
    * {@code CAST} does: {@code TIMESTAMP(3)} keeps milliseconds.
    */
-  private static Instant instant(Timestamp celTimestamp, int precision) {
+  private static Instant truncatedInstant(Instant celTimestamp, int precision) {
     return Instant.ofEpochSecond(
-        celTimestamp.getSeconds(), truncatedNanos(celTimestamp.getNanos(), precision));
+        celTimestamp.getEpochSecond(), truncatedNanos(celTimestamp.getNano(), precision));
   }
 
   /**
    * Cuts the fraction of a second to the precision of the output type, toward zero: with precision
-   * 0, -1.5 s becomes -1 s. The sign of the CEL seconds and nanos can differ, see {@link
-   * #duration}, so the cut uses the absolute value.
+   * 0, -1.5 s becomes -1 s. A Java duration always has positive nanos (-1.5 s is -2 s plus 0.5 s),
+   * so the cut uses the absolute value.
    */
-  private static java.time.Duration javaDuration(Duration celDuration, int fractionalPrecision) {
-    var javaDuration =
-        java.time.Duration.ofSeconds(celDuration.getSeconds(), celDuration.getNanos());
-    var absoluteDuration = javaDuration.abs();
+  private static Duration truncatedDuration(Duration celDuration, int fractionalPrecision) {
+    var absoluteDuration = celDuration.abs();
     var truncatedDuration =
-        java.time.Duration.ofSeconds(
+        Duration.ofSeconds(
             absoluteDuration.getSeconds(),
             truncatedNanos(absoluteDuration.getNano(), fractionalPrecision));
-    return javaDuration.isNegative() ? truncatedDuration.negated() : truncatedDuration;
+    return celDuration.isNegative() ? truncatedDuration.negated() : truncatedDuration;
   }
 
   /** Cuts positive nanoseconds to a number of fractional digits, from 0 to 9. */
@@ -513,12 +509,11 @@ final class CelTypeMapping {
       case TINYINT, SMALLINT, INTEGER, BIGINT -> ((Number) flinkValue).longValue();
       case FLOAT, DOUBLE -> ((Number) flinkValue).doubleValue();
       case DECIMAL -> ((BigDecimal) flinkValue).doubleValue();
-      case BINARY, VARBINARY -> ByteString.copyFrom((byte[]) flinkValue);
-      case TIMESTAMP_WITHOUT_TIME_ZONE ->
-          timestamp(((LocalDateTime) flinkValue).toInstant(ZoneOffset.UTC));
-      case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> timestamp((Instant) flinkValue);
-      case DATE -> timestamp(((LocalDate) flinkValue).atStartOfDay(ZoneOffset.UTC).toInstant());
-      case INTERVAL_DAY_TIME -> duration((java.time.Duration) flinkValue);
+      // A copy, because CelByteString wraps the array that it gets.
+      case BINARY, VARBINARY -> CelByteString.of(((byte[]) flinkValue).clone());
+      case TIMESTAMP_WITHOUT_TIME_ZONE -> ((LocalDateTime) flinkValue).toInstant(ZoneOffset.UTC);
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE, INTERVAL_DAY_TIME -> flinkValue;
+      case DATE -> ((LocalDate) flinkValue).atStartOfDay(ZoneOffset.UTC).toInstant();
       case ARRAY -> celList((Object[]) flinkValue, ((ArrayType) flinkType).getElementType());
       case MAP -> celMap((Map<?, ?>) flinkValue, (MapType) flinkType);
       case ROW -> celRow((Row) flinkValue, (RowType) flinkType);
@@ -526,27 +521,6 @@ final class CelTypeMapping {
           throw new IllegalArgumentException(
               "CEL has no type for " + flinkType.asSummaryString() + ".");
     };
-  }
-
-  private static Timestamp timestamp(Instant instant) {
-    return Timestamp.newBuilder()
-        .setSeconds(instant.getEpochSecond())
-        .setNanos(instant.getNano())
-        .build();
-  }
-
-  /**
-   * A Java duration always has positive nanos: -1.5 s is -2 s plus 0.5 s. A protobuf duration needs
-   * the same sign in both fields: -1.5 s is -1 s and -0.5 s.
-   */
-  private static Duration duration(java.time.Duration javaDuration) {
-    var seconds = javaDuration.getSeconds();
-    var nanos = javaDuration.getNano();
-    if (seconds < 0 && nanos > 0) {
-      seconds += 1;
-      nanos -= 1_000_000_000;
-    }
-    return Duration.newBuilder().setSeconds(seconds).setNanos(nanos).build();
   }
 
   private static List<Object> celList(Object[] flinkElements, LogicalType elementType) {

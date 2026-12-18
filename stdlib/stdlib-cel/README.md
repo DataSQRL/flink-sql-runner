@@ -78,7 +78,7 @@ A policy can read a column only if the column name is a CEL identifier: a letter
 - `TIMESTAMP` and `DATE` have no time zone, so they are read as UTC. A date column compares at midnight UTC, not at midnight in local time: `installed_on < timestamp("2025-06-01T00:00:00Z")`. To compare in another time zone, convert the column in SQL first.
 - Columns of other types, such as `TIME` and `INTERVAL YEAR TO MONTH`, are not variables, because CEL has no type for them. A policy that reads one fails with an error that names the column type, for example: `Column 'opens_at' has the type TIME(0), which a CEL policy cannot read. Convert it in SQL before cel_evaluate, for example to a STRING.`
 - An int and a double compare with each other: `amount >= 100` works for a `DOUBLE` column. In arithmetic, write a double literal with a double column: `amount + 1.0`.
-- The CEL standard library and its macros (`has`, `all`, `exists`, `exists_one`, `map`, `filter`) are available. CEL extensions are not enabled.
+- The CEL standard library and its macros (`has`, `all`, `exists`, `exists_one` or `existsOne`, `map`, `filter`) are available. CEL extensions are not enabled.
 - A policy has no clock function. It reads time only from its input columns, so a replay gives the same result.
 
 ## Output
@@ -177,4 +177,4 @@ The job still starts. Only a policy that reads such a column fails, at runtime, 
 - Each policy text compiles once per parallel instance. The compiled program, or the compile error, is cached for the 1000 most recently used policies.
 - One evaluation runs at most 100,000 macro iterations (`all`, `exists`, `map`, `filter`). Nested macros multiply their iterations. A policy that needs more fails with `Iteration budget exceeded` in `cel_error`, so it cannot block the job.
 - The input has row semantics, so the function does not shuffle rows by key. It keeps no state and registers no timers.
-- CEL and its dependencies (Guava, Protobuf, ANTLR, RE2/J, ThreeTen-Extra) are shaded and relocated into this module's JAR, so they cannot conflict with other versions on the classpath.
+- CEL and its dependencies (Guava, Protobuf, ANTLR, RE2/J) are shaded and relocated into this module's JAR, so they cannot conflict with other versions on the classpath.
