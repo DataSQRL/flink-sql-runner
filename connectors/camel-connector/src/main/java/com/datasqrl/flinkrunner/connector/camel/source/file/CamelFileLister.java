@@ -31,10 +31,10 @@ import org.apache.camel.support.ExpressionAdapter;
 import org.apache.camel.util.URISupport;
 
 /**
- * Lists a {@code file:}, {@code ftp:}, {@code ftps:} or {@code sftp:} location through Camel's
- * polling consumer. Each receive lists the directory and returns the first file, in {@code
- * file.order}, whose version isn't skipped; an empty exchange means none is left. Readiness rules
- * and include/exclude patterns are applied by Camel while listing.
+ * Lists a {@code file:}, {@code ftp:}, {@code ftps:} or {@code sftp:} location through the runtime,
+ * which takes the files of one Camel poll in {@code file.order}, skipping the versions the reader
+ * rejects, and polls again until a poll finds nothing. Readiness rules and include/exclude patterns
+ * are applied by Camel while listing.
  */
 final class CamelFileLister implements FileLister {
 
@@ -59,7 +59,8 @@ final class CamelFileLister implements FileLister {
   @Override
   public ListedFile next(Predicate<String> skip) throws IOException {
     repository.skip(skip);
-    if (!rateLimiter.tryAcquire(timeoutMs)) {
+    // A poll lists the location; its files come without listing it again.
+    if (!runtime.pollUnderWay() && !rateLimiter.tryAcquire(timeoutMs)) {
       return null;
     }
     Exchange exchange = runtime.receive(timeoutMs);
@@ -69,7 +70,7 @@ final class CamelFileLister implements FileLister {
     GenericFile<?> file =
         exchange.getProperty(ExchangePropertyKey.FILE_EXCHANGE_FILE, GenericFile.class);
     if (file == null) {
-      // sendEmptyMessageWhenIdle: the listing had nothing left to read.
+      // A poll found nothing left to read.
       runtime.done(exchange);
       return DONE;
     }
@@ -115,10 +116,6 @@ final class CamelFileLister implements FileLister {
     files.setIdempotentEager(false);
     files.setIdempotentRepository(repository);
     files.setIdempotentKey(VERSION);
-    // Sort the whole listing before picking a file, not just the first file found.
-    files.setEagerMaxMessagesPerPoll(false);
-    // An empty exchange instead of a receive timeout marks the end of a listing.
-    files.setSendEmptyMessageWhenIdle(true);
 
     switch (settings.readiness().kind()) {
       case STABLE_SIZE -> files.setReadLock("changed");

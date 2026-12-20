@@ -105,6 +105,17 @@ class CamelAckSourceTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, -1})
+  void givenNoEmptyPolls_whenMakingTheSourceBounded_thenRejected(int emptyPolls) {
+    CamelAckSource.Builder<String, String> builder =
+        CamelAckSource.builder(new BodyAckSource("file:inbox", body -> body));
+
+    assertThatThrownBy(() -> builder.stopAfterEmptyPolls(emptyPolls))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("stopAfterEmptyPolls must be positive, got " + emptyPolls);
+  }
+
   @Test
   void givenComponentThatPollsRarely_whenReceiving_thenTheReceiveReturnsWithinTheFetchTimeout()
       throws Exception {

@@ -59,11 +59,12 @@ import org.junit.jupiter.api.Test;
  */
 class CamelCursorSourceIT {
 
-  // A poll that finds a new row requests once more, to see that it has caught up.
-  private static final int REQUESTS_OF_ONE_POLL = 2;
+  // Stops a poll that never ends; one that completes reads far fewer records.
+  private static final int RECORDS_BEFORE_GIVING_UP = 10;
 
   private final List<long[]> rows = new CopyOnWriteArrayList<>();
   private volatile boolean sorted = true;
+  private volatile boolean newRowPerRequest;
   private volatile long delayMs;
   private final AtomicInteger failNext = new AtomicInteger();
   private TestHttpServer api;
@@ -76,7 +77,7 @@ class CamelCursorSourceIT {
   }
 
   @Test
-  void givenPagedApi_whenRunningBounded_thenFollowsPagesAndRequestsUntilCaughtUp()
+  void givenPagedApi_whenRunningBounded_thenFollowsPagesAndCompletesThePollAfterTheLast()
       throws Exception {
     addRows(1, 10, 2, 10, 3, 10, 4, 20, 5, 30);
     startApi();
@@ -85,10 +86,38 @@ class CamelCursorSourceIT {
 
     assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2", "3", "4", "5");
     assertThat(timestamps(polled)).as("one poll, one timestamp: " + polled).hasSize(1);
-    // The last page moved the cursor to 30, so the source asked again from there, got row 5
-    // back without progress, and stopped.
-    assertThat(queries())
-        .containsExactly("since=0", "since=0&page=1", "since=0&page=2", "since=30");
+    assertThat(queries()).containsExactly("since=0", "since=0&page=1", "since=0&page=2");
+  }
+
+  @Test
+  void givenApiWithANewRowByEveryRequest_whenRunningBounded_thenThePollStillCompletes()
+      throws Exception {
+    addRows(1, 10);
+    newRowPerRequest = true;
+    startApi();
+
+    List<Polled> polled =
+        run(builder().bounded(true), seen -> seen.size() > RECORDS_BEFORE_GIVING_UP);
+
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2");
+    assertThat(queries()).containsExactly("since=0");
+  }
+
+  @Test
+  void givenLimitedRequests_whenResponsesAreFull_thenRequestsAgainUntilOneIsNot() throws Exception {
+    addRows(1, 10, 2, 20, 3, 30);
+    startApi();
+
+    List<Polled> polled =
+        run(
+            CamelCursorSource.builder(new LimitedCursor(api.url("/rows")))
+                .fetchTimeout(Duration.ofMillis(100))
+                .bounded(true));
+
+    assertThat(ids(polled)).containsExactlyInAnyOrder("1", "2", "3");
+    assertThat(timestamps(polled)).as("one poll, one timestamp: " + polled).hasSize(1);
+    // Each request also reads the row at the position, as the cursor is >=. The third isn't full.
+    assertThat(queries()).containsExactly("since=0", "since=20", "since=30");
   }
 
   @Test
@@ -105,8 +134,7 @@ class CamelCursorSourceIT {
                 .fetchTimeout(Duration.ofMillis(100))
                 .bounded(true));
 
-    // The request after the last page re-reads the boundary row 3.
-    assertThat(polled).as("" + polled).hasSize(4);
+    assertThat(polled).as("" + polled).hasSize(3);
     for (Polled record : polled) {
       assertThat(record.value()).isEqualTo(String.valueOf(record.timestamp()));
     }
@@ -171,7 +199,8 @@ class CamelCursorSourceIT {
               PolledRecords.awaitOperatorWatermark();
               addRows(1, 10);
               PolledRecords.awaitCollected(1);
-              awaitRequests(api.requests().size() + REQUESTS_OF_ONE_POLL);
+              // The next poll's request: the one that read the first row is over.
+              awaitRequests(api.requests().size() + 1);
               addRows(2, 20);
             });
     adder.setDaemon(true);
@@ -459,12 +488,12 @@ class CamelCursorSourceIT {
     }
   }
 
-  /** Caps every response at one page with a LIMIT, never pages, and drops every record. */
-  static final class DroppingLimitedCursor extends RowsCursor {
+  /** Caps every response at one page with a LIMIT and never pages. */
+  static class LimitedCursor extends RowsCursor {
 
     private static final int PAGE_SIZE = 2;
 
-    DroppingLimitedCursor(String url) {
+    LimitedCursor(String url) {
       super(url);
     }
 
@@ -476,6 +505,14 @@ class CamelCursorSourceIT {
     @Override
     public Optional<Request> next(Exchange response) {
       return Optional.empty();
+    }
+  }
+
+  /** Caps every response at one page with a LIMIT, never pages, and drops every record. */
+  static final class DroppingLimitedCursor extends LimitedCursor {
+
+    DroppingLimitedCursor(String url) {
+      super(url);
     }
 
     @Override
@@ -545,6 +582,10 @@ class CamelCursorSourceIT {
     for (String param : query.split("&")) {
       String[] kv = param.split("=");
       params.put(kv[0], kv[1]);
+    }
+    if (newRowPerRequest) {
+      long id = rows.size() + 1;
+      addRows(id, id * 10);
     }
     long since = Long.parseLong(params.get("since"));
     int page = Integer.parseInt(params.getOrDefault("page", "0"));

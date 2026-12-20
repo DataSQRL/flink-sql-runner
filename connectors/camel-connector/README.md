@@ -299,13 +299,15 @@ and is retried the same way. A missing Camel component fails the job straight aw
 source after one listing is fully processed, and an ack source after `ack.empty-polls` empty
 receives in a row. A receive counts as empty only when it reached the endpoint and no fetch failed
 since the previous one: a failing endpoint fails the job after `retry.max-attempts` instead of
-looking empty. Empty is still a heuristic, not proof that the source system is drained: SQS short
+looking empty. A JMS receive counts as empty only while no received message waits for its commit,
+because a broker can hold messages back from an open transaction, as ActiveMQ does after its
+`maxPageSize` of 200; so a bounded JMS read needs checkpointing to finish. Empty is still a heuristic, not proof that the source system is drained: SQS short
 polling can answer with nothing while messages wait, so use long polling (`waitTimeSeconds`)
 there, and a receive can time out before the component has polled at all. Keep
 `ack.empty-polls` times `fetch.timeout` well above the time the system needs to answer; what a
 bounded run leaves behind is delivered on the next run. With `retry.max-attempts = 0`, a component that reports a failed poll only to
 Camel's poll strategy or exception handler, such as SQS, has it logged, and the receive still looks
-empty; one whose `receive` throws, such as JMS or file, fails the job. Under `execution.runtime-mode = BATCH`, cursor and file sources are bounded
+empty; one whose `receive` throws, such as JMS, file, FTP or SFTP, fails the job. Under `execution.runtime-mode = BATCH`, cursor and file sources are bounded
 without the option. Ack sources are rejected in BATCH mode, because without checkpoints there is no
 safe point to acknowledge: run them in streaming mode with `scan.bounded`, and the final checkpoint
 fires the acks.
@@ -430,9 +432,11 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
 
 ### Cursor mode
 
-- Requests go through Camel's `ProducerTemplate`. A poll follows `next(response)` page by page; if
-  the last page moved the position, it requests again straight away, otherwise the poll is complete
-  and the next one starts after `poll.interval`, or at the next `poll.cron` match.
+- Requests go through Camel's `ProducerTemplate`. A poll follows `next(response)` page by page and
+  is complete after the last page; the next one starts after `poll.interval`, or at the next
+  `poll.cron` match, and reads what was written in between. Only a last page as full as its
+  request's `Request.limit(n)` may have cut records off, so it is followed by another request from
+  the position it reached.
 - The emitter moves the checkpointed position to each emitted record's position, so a restore
   re-requests from there. Records must arrive in position order: within one response and its
   pages, a record behind the previous one (for a `Comparable` position) fails the job.
@@ -441,8 +445,9 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   record is emitted. A response capped by a LIMIT must declare the cap with
   `Request.limit(n)`: when a response that full leaves the position where it was, because every
   record was dropped, failed or shares that position, the job fails with a message, instead of
-  requesting the same page on every poll and never reading what follows it. Prefer filtering in
-  the request, or paging with `next`.
+  requesting the same page forever and never reading what follows it. A cap that isn't declared
+  ends the poll after the capped response, so a bounded source finishes without the records after
+  it. Prefer filtering in the request, or paging with `next`.
 - `cursor.lookback` starts every request that far before the position, so rows that concurrent
   writers commit out of position order are still read. Rows in the window are emitted again and
   deduplicated downstream; they never move the position back. The position must be `Comparable`,
@@ -476,9 +481,11 @@ Other Java types Flink can convert to the column's type work too. A `null` compo
   again.
 - `file.ready`: `stable-size` (Camel's `readLock=changed`), `trigger:<suffix>` (Camel's
   `doneFileName`) or `none`. `file.order`: `name`, `mtime` or `none`.
-- Reading has a cost per file, all of it on the fetcher thread:
-  - Camel hands over one file per listing, so reading K new files lists the location K + 1
-    times, and every listing counts against `rate-limit`.
+- Reading has a cost per file:
+  - A Camel poll lists the location once and takes up to 1,000 of its files in `file.order`, one
+    at a time, on a thread of its own. A poll that took files is followed by another, which lists
+    what arrived meanwhile, so reading K new files lists the location K / 1,000 + 2 times or
+    fewer, and every listing counts against `rate-limit`.
   - `stable-size` can't succeed on its first look at a file: it waits one
     `readLockCheckInterval` and compares again. That is 1 s per file for `file:` and 5 s for
     `ftp:` and `sftp:` by default, so a backlog of 1,000 files on SFTP spends over an hour

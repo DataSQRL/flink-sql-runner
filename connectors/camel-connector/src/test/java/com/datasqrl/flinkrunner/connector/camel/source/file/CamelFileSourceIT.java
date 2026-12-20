@@ -18,6 +18,7 @@ package com.datasqrl.flinkrunner.connector.camel.source.file;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.datasqrl.flinkrunner.camel.Bind;
 import com.datasqrl.flinkrunner.camel.FileSource;
 import com.datasqrl.flinkrunner.connector.camel.source.FailOnceAfterCheckpoint;
 import com.datasqrl.flinkrunner.connector.camel.source.PolledRecords;
@@ -42,6 +43,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.apache.camel.Exchange;
+import org.apache.camel.component.file.GenericFileFilter;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -104,6 +106,28 @@ class CamelFileSourceIT {
       previousT = record.timestamp();
     }
     assertThat(filesIn(dir)).containsExactlyInAnyOrder("a.txt", "b.txt", "c.txt");
+  }
+
+  @Test
+  void givenBacklog_whenReadingBounded_thenOnePollListsTheLocationForAllOfIt() throws Exception {
+    int files = 300;
+    IntStream.range(0, files)
+        .forEach(i -> writeFile(String.format("f%03d.txt", i), String.format("r%03d", i)));
+    CountingLines.FILTERED.set(0);
+
+    List<Polled> polled =
+        run(
+            CamelFileSource.builder(new CountingLines("file:" + dir + "?filter=#counting"))
+                .readiness(CamelFileSource.Readiness.none())
+                .fetchTimeout(Duration.ofMillis(100))
+                .bounded(true),
+            null,
+            seen -> false);
+
+    assertThat(values(polled)).hasSize(files).isSorted();
+    // One poll takes every file, and the next finds nothing left: two listings, where listing
+    // once per file would be one more than there are files.
+    assertThat(CountingLines.FILTERED.get()).isEqualTo(2 * files);
   }
 
   @Test
@@ -495,6 +519,41 @@ class CamelFileSourceIT {
     @Override
     public Iterable<String> records(Exchange file) throws InterruptedException {
       Thread.sleep(3 * PolledRecords.CLOCK_LAG.toMillis());
+      return file.getMessage().getBody(String.class).lines().toList();
+    }
+
+    @Override
+    public String map(String line) {
+      return line;
+    }
+  }
+
+  /** Every line of a file is a record, and its location counts the files it filters. */
+  public static final class CountingLines implements FileSource<String, String> {
+
+    static final AtomicInteger FILTERED = new AtomicInteger();
+
+    private final String location;
+
+    CountingLines(String location) {
+      this.location = location;
+    }
+
+    @Bind("counting")
+    public GenericFileFilter<Object> counting() {
+      return file -> {
+        FILTERED.incrementAndGet();
+        return true;
+      };
+    }
+
+    @Override
+    public String location() {
+      return location;
+    }
+
+    @Override
+    public Iterable<String> records(Exchange file) {
       return file.getMessage().getBody(String.class).lines().toList();
     }
 

@@ -180,7 +180,7 @@ public final class CamelFileSource<R> extends CamelSource<R, FileSplit> {
     } else {
       SeenSetRepository repository = new SeenSetRepository();
       runtime =
-          CamelRuntime.receiving(
+          CamelRuntime.listing(
               contextFactory,
               pollErrors,
               settings.location(),

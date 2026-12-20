@@ -38,11 +38,13 @@ import org.slf4j.LoggerFactory;
  * ProducerTemplate and hands that page's mapped records to the emitter.
  *
  * <p>A poll starts with {@code request(position)} and follows {@code next(response)} page by page.
- * After the last page, a poll whose position advanced requests again straight away; otherwise it is
- * complete, and the next one starts after the poll interval. In full-refresh mode every poll pages
- * through everything from the start position once. Every record of a poll carries the poll's
- * timestamp T. After a restore, a poll that was in progress is re-run with the same T: an
- * incremental poll from the checkpointed position, a full refresh from the start.
+ * A last page as full as its request's {@link Request#limit()} may have cut records off, so the
+ * poll requests again from the position it reached; any other last page completes the poll, and the
+ * next one starts after the poll interval. A source that always has a new record by the next
+ * request therefore still completes its polls. In full-refresh mode every poll pages through
+ * everything from the start position once. Every record of a poll carries the poll's timestamp T.
+ * After a restore, a poll that was in progress is re-run with the same T: an incremental poll from
+ * the checkpointed position, a full refresh from the start.
  *
  * <p>A poll's start is handed to the emitter in a fetch of its own, before the first request, and
  * its end once the last page is read, with or without records.
@@ -151,13 +153,12 @@ final class CursorSplitReader<OUT, POS, IN, R>
       pending = nextPage.get();
       return false;
     }
-    if (!settings.fullRefresh() && !Objects.equals(position, requestedFrom)) {
-      // Caught up with this request but not necessarily with the source: ask again.
+    boolean full = request.limit() != Request.NO_LIMIT && rows >= request.limit();
+    if (full && !settings.fullRefresh()) {
+      // It may have cut records off, which only a request from the position reached reads.
+      requireProgress(request, rows);
       requestSince(position);
       return false;
-    }
-    if (!settings.fullRefresh()) {
-      requireNotCutOff(request, rows);
     }
     return completePoll(records);
   }
@@ -181,11 +182,11 @@ final class CursorSplitReader<OUT, POS, IN, R>
   }
 
   /**
-   * A full page that left the position where it was would be requested again on every poll, and the
+   * A full page that left the position where it was would be requested again forever, and the
    * records behind it never read.
    */
-  private void requireNotCutOff(Request request, long rows) throws IOException {
-    if (request.limit() != Request.NO_LIMIT && rows >= request.limit()) {
+  private void requireProgress(Request request, long rows) throws IOException {
+    if (Objects.equals(position, requestedFrom)) {
       throw new IOException(
           "A request of "
               + source.getClass().getName()

@@ -96,7 +96,9 @@ final class AckSplitReader<OUT, R> extends CamelSplitReader<AckRecord<R>, AckSpl
     if (answered || received > 0) {
       endPoll(records);
     }
-    emptyPolls = received == 0 && answered ? emptyPolls + 1 : 0;
+    // Nor is one while received messages wait for their commit: the broker may hold more back.
+    boolean empty = received == 0 && answered && !runtime.receiveAwaitedCommit();
+    emptyPolls = empty ? emptyPolls + 1 : 0;
     boolean finished = settings.isBounded() && emptyPolls >= settings.stopAfterEmptyPolls();
     if (finished) {
       LOG.info(

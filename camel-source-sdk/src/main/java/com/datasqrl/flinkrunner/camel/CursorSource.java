@@ -29,10 +29,11 @@ import org.apache.camel.Exchange;
  *
  * <p>Each poll sends {@link #request(Object)} for the current position, splits the response into
  * records, maps them and follows {@link #next(Exchange)} page by page. The position advances record
- * by record. When the last page moved the position, the source requests again straight away;
- * otherwise the poll is complete. Records must come in position order. Overlapping cursors ({@code
- * >=}) must page with {@code next}, never with a LIMIT, so a burst of rows sharing one position
- * can't be cut off.
+ * by record. The poll is complete after the last page, unless that page is as full as its request's
+ * {@link Request#limit(int)}: it may then have cut records off, and the source requests again from
+ * the position it reached. Records must come in position order. Overlapping cursors ({@code >=})
+ * must page with {@code next}, never with a LIMIT, so a burst of rows sharing one position can't be
+ * cut off.
  *
  * <p>Only an emitted record has a position: one that {@link #map(Object)} drops or throws on leaves
  * the position where it is, and is requested again until a later record is emitted. That is

@@ -54,7 +54,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>camel-jms and the components built on it (amqp, activemq, ...) commit inside their own {@code
  * receive}, so their endpoints are read through a {@link TransactedJmsConsumer} instead, which the
- * acker thread commits.
+ * acker thread commits. A file-mode location is read through a {@link FileListingConsumer}, which
+ * lists it once per Camel poll rather than once per file.
  */
 @Internal
 public final class CamelRuntime implements AutoCloseable {
@@ -70,33 +71,38 @@ public final class CamelRuntime implements AutoCloseable {
   private final PollErrors pollErrors;
   private final Map<String, EndpointSetup> endpointSetups;
   private final Optional<String> receiveUri;
+  private final boolean listsFiles;
   private final ExecutorService acker =
       Executors.newSingleThreadExecutor(new ExecutorThreadFactory("camel-source-acker"));
   private final AtomicInteger unacked = new AtomicInteger();
   private final AtomicReference<Throwable> ackFailure = new AtomicReference<>();
-  // Fetcher-thread state for receiveAnswered.
+  // Fetcher-thread state for receiveAnswered and receiveAwaitedCommit.
   private long failuresSeen;
   private boolean receiveAnswered;
+  private boolean receiveAwaitedCommit;
 
   private CamelContext context;
   private volatile ConsumerTemplate consumer;
   private volatile TransactedJmsConsumer jmsConsumer;
+  private volatile FileListingConsumer listingConsumer;
   private ProducerTemplate producer;
 
   private CamelRuntime(
       CamelContextFactory contextFactory,
       PollErrors pollErrors,
       Map<String, EndpointSetup> endpointSetups,
-      Optional<String> receiveUri) {
+      Optional<String> receiveUri,
+      boolean listsFiles) {
     this.contextFactory = contextFactory;
     this.pollErrors = pollErrors;
     this.endpointSetups = endpointSetups;
     this.receiveUri = receiveUri;
+    this.listsFiles = listsFiles;
   }
 
   /** A runtime that only sends requests, to any endpoint. */
   public static CamelRuntime sending(CamelContextFactory contextFactory, PollErrors pollErrors) {
-    return new CamelRuntime(contextFactory, pollErrors, Map.of(), Optional.empty());
+    return new CamelRuntime(contextFactory, pollErrors, Map.of(), Optional.empty(), false);
   }
 
   /** A runtime that only sends requests, with one endpoint configured before the first. */
@@ -106,7 +112,7 @@ public final class CamelRuntime implements AutoCloseable {
       String endpointUri,
       EndpointSetup endpointSetup) {
     return new CamelRuntime(
-        contextFactory, pollErrors, Map.of(endpointUri, endpointSetup), Optional.empty());
+        contextFactory, pollErrors, Map.of(endpointUri, endpointSetup), Optional.empty(), false);
   }
 
   /**
@@ -119,7 +125,29 @@ public final class CamelRuntime implements AutoCloseable {
       String endpointUri,
       EndpointSetup endpointSetup) {
     return new CamelRuntime(
-        contextFactory, pollErrors, Map.of(endpointUri, endpointSetup), Optional.of(endpointUri));
+        contextFactory,
+        pollErrors,
+        Map.of(endpointUri, endpointSetup),
+        Optional.of(endpointUri),
+        false);
+  }
+
+  /**
+   * A runtime that receives the files of one file-mode location, one at a time: each must be
+   * {@linkplain #done done} before the next is received. Its endpoint is configured before Camel
+   * creates its consumer.
+   */
+  public static CamelRuntime listing(
+      CamelContextFactory contextFactory,
+      PollErrors pollErrors,
+      String endpointUri,
+      EndpointSetup endpointSetup) {
+    return new CamelRuntime(
+        contextFactory,
+        pollErrors,
+        Map.of(endpointUri, endpointSetup),
+        Optional.of(endpointUri),
+        true);
   }
 
   /** Configures an endpoint once, before it is used. */
@@ -191,11 +219,15 @@ public final class CamelRuntime implements AutoCloseable {
   }
 
   private void consumeFrom(Endpoint endpoint) {
+    throwOnConnectFailure(endpoint);
     if (pollErrors.retries()) {
       reportErrorsTo(endpoint);
     }
     if (isJms(endpoint)) {
       jmsConsumer = new TransactedJmsConsumer(endpoint, pollErrors.failuresBeforeGivingUp());
+    }
+    if (listsFiles) {
+      listingConsumer = new FileListingConsumer(endpoint);
     }
   }
 
@@ -209,6 +241,9 @@ public final class CamelRuntime implements AutoCloseable {
   public Exchange receive(long timeoutMs) throws IOException {
     pollErrors.checkAttempts();
     boolean attempted = pollErrors.attemptAllowed();
+    // Taken before the receive: a commit can only clear it in between, never during one.
+    TransactedJmsConsumer jms = jmsConsumer;
+    receiveAwaitedCommit = jms != null && jms.holdsUncommitted();
     Exchange exchange = null;
     if (attempted) {
       exchange = receiveOrFail(timeoutMs);
@@ -241,10 +276,13 @@ public final class CamelRuntime implements AutoCloseable {
         // JMS has no poll strategy to report an empty poll, so a receive that returns is one.
         pollErrors.succeeded();
       } else {
-        exchange =
-            timeoutMs == NO_WAIT
-                ? consumer.receiveNoWait(endpointUri)
-                : consumer.receive(endpointUri, timeoutMs);
+        if (listingConsumer != null) {
+          exchange = listingConsumer.receive(timeoutMs);
+        } else if (timeoutMs == NO_WAIT) {
+          exchange = consumer.receiveNoWait(endpointUri);
+        } else {
+          exchange = consumer.receive(endpointUri, timeoutMs);
+        }
         if (exchange != null) {
           pollErrors.succeeded();
         }
@@ -268,6 +306,23 @@ public final class CamelRuntime implements AutoCloseable {
    */
   public boolean receiveAnswered() {
     return receiveAnswered;
+  }
+
+  /**
+   * Whether the latest {@link #receive} ran while a JMS transaction held messages that wait for
+   * their commit. The broker may hold more back until then, so an empty receive doesn't mean the
+   * queue is empty. Called on the fetcher thread.
+   */
+  public boolean receiveAwaitedCommit() {
+    return receiveAwaitedCommit;
+  }
+
+  /**
+   * Whether a Camel poll of a file-mode location is under way, so the next {@link #receive}
+   * continues it instead of listing the location again. Called on the fetcher thread.
+   */
+  public boolean pollUnderWay() {
+    return listingConsumer != null && listingConsumer.pollUnderWay();
   }
 
   /** Exchanges received and not yet acknowledged. */
@@ -306,6 +361,9 @@ public final class CamelRuntime implements AutoCloseable {
       consumer.doneUoW(exchange);
     } finally {
       unacked.decrementAndGet();
+      if (listingConsumer != null) {
+        listingConsumer.released(exchange);
+      }
     }
   }
 
@@ -405,13 +463,11 @@ public final class CamelRuntime implements AutoCloseable {
   }
 
   /**
-   * Hooks fetch errors into {@code pollErrors} before ConsumerTemplate creates the consumer.
-   * Scheduled poll consumers report failed polls to their poll strategy; event-driven consumers
-   * only to their exception handler. A user-configured strategy or handler is left alone.
+   * FTP and SFTP skip a poll they can't connect or log in for, logging one WARN, unless told to
+   * throw. A skipped poll looks like an empty one, so a bounded source would finish with nothing.
+   * Told to throw, their {@code receive} throws, with retries on or off.
    */
-  private void reportErrorsTo(Endpoint endpoint) {
-    // FTP and SFTP skip a poll they can't connect or log in for, logging one WARN, unless told
-    // to throw.
+  private static void throwOnConnectFailure(Endpoint endpoint) {
     if (!setsParameter(endpoint, THROW_ON_CONNECT_FAILED)) {
       PropertyConfigurer configurer = endpoint.getComponent().getEndpointPropertyConfigurer();
       if (configurer != null) {
@@ -419,6 +475,14 @@ public final class CamelRuntime implements AutoCloseable {
             endpoint.getCamelContext(), endpoint, THROW_ON_CONNECT_FAILED, true, true);
       }
     }
+  }
+
+  /**
+   * Hooks fetch errors into {@code pollErrors} before ConsumerTemplate creates the consumer.
+   * Scheduled poll consumers report failed polls to their poll strategy; event-driven consumers
+   * only to their exception handler. A user-configured strategy or handler is left alone.
+   */
+  private void reportErrorsTo(Endpoint endpoint) {
     if (endpoint instanceof ScheduledPollEndpoint scheduled) {
       if (scheduled.getPollStrategy() == null) {
         scheduled.setPollStrategy(pollErrors);
@@ -452,10 +516,12 @@ public final class CamelRuntime implements AutoCloseable {
     try (CamelContext startedContext = context;
         ConsumerTemplate startedConsumer = consumer;
         TransactedJmsConsumer startedJmsConsumer = jmsConsumer;
+        FileListingConsumer startedListingConsumer = listingConsumer;
         ProducerTemplate startedProducer = producer) {
       context = null;
       consumer = null;
       jmsConsumer = null;
+      listingConsumer = null;
       producer = null;
     }
   }

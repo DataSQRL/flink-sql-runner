@@ -32,6 +32,8 @@ import org.apache.camel.component.file.remote.RemoteFileEndpoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Runs the runtime against an embedded JMS broker that the tests take down and bring back. */
 class CamelRuntimeTest {
@@ -40,6 +42,7 @@ class CamelRuntimeTest {
   private static final long RECEIVE_TIMEOUT_MS = 200;
   private static final int MAX_ATTEMPTS = 2;
   private static final Duration BROKER_TIMEOUT = Duration.ofSeconds(30);
+  private static final String UNREACHABLE_SFTP = "sftp://localhost:1/in?maximumReconnectAttempts=0";
 
   private TestJmsBroker broker;
   private String endpointUri;
@@ -221,22 +224,73 @@ class CamelRuntimeTest {
     }
   }
 
-  @Test
-  void givenSftpEndpoint_whenRetriesAreOn_thenConnectFailuresThrowUnlessTheEndpointSaysOtherwise()
-      throws Exception {
-    assertThat(throwsOnConnectFailure("sftp://localhost:1/in")).isTrue();
+  @ParameterizedTest
+  @ValueSource(ints = {0, MAX_ATTEMPTS})
+  void givenSftpEndpoint_whenStarting_thenConnectFailuresThrowUnlessTheEndpointSaysOtherwise(
+      int maxAttempts) throws Exception {
+    RetrySettings retry = new RetrySettings(maxAttempts, Duration.ZERO, Duration.ZERO);
+    assertThat(throwsOnConnectFailure("sftp://localhost:1/in", retry)).isTrue();
     // The option's name inside another option's value doesn't count as setting it.
     assertThat(
-            throwsOnConnectFailure("sftp://localhost:1/in?include=throwExceptionOnConnectFailed"))
+            throwsOnConnectFailure(
+                "sftp://localhost:1/in?include=throwExceptionOnConnectFailed", retry))
         .isTrue();
-    assertThat(throwsOnConnectFailure("sftp://localhost:1/in?throwExceptionOnConnectFailed=false"))
+    assertThat(
+            throwsOnConnectFailure(
+                "sftp://localhost:1/in?throwExceptionOnConnectFailed=false", retry))
         .isFalse();
   }
 
-  private boolean throwsOnConnectFailure(String sftpUri) throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void givenRetriesOffAndUnreachableSftpServer_whenReceiving_thenTheFetchFails(boolean listing)
+      throws Exception {
+    PollErrors retriesOff = new PollErrors(UNREACHABLE_SFTP, RetrySettings.OFF);
+    try (CamelRuntime sftp =
+        listing
+            ? CamelRuntime.listing(contextFactory(), retriesOff, UNREACHABLE_SFTP, endpoint -> {})
+            : CamelRuntime.receiving(
+                contextFactory(), retriesOff, UNREACHABLE_SFTP, endpoint -> {})) {
+      assertThat(sftp.start(RECEIVE_TIMEOUT_MS)).isTrue();
+
+      // A listing polls on a thread of its own, so its receives can return before it fails.
+      long deadline = System.nanoTime() + BROKER_TIMEOUT.toNanos();
+      assertThatThrownBy(
+              () -> {
+                while (System.nanoTime() < deadline) {
+                  assertThat(sftp.receive(RECEIVE_TIMEOUT_MS)).isNull();
+                }
+              })
+          .isInstanceOf(IOException.class)
+          .hasMessageStartingWith("Fetch from sftp://localhost:1/in");
+    }
+  }
+
+  @Test
+  void givenListingRuntime_whenAPollFails_thenItCountsAsOneFailedFetch() throws Exception {
+    PollErrors errors =
+        new PollErrors(
+            UNREACHABLE_SFTP, new RetrySettings(MAX_ATTEMPTS, Duration.ZERO, Duration.ZERO));
+    try (CamelRuntime sftp =
+        CamelRuntime.listing(contextFactory(), errors, UNREACHABLE_SFTP, endpoint -> {})) {
+      assertThat(sftp.start(RECEIVE_TIMEOUT_MS)).isTrue();
+
+      long deadline = System.nanoTime() + BROKER_TIMEOUT.toNanos();
+      while (errors.consecutiveFailures() == 0 && System.nanoTime() < deadline) {
+        assertThat(sftp.receive(RECEIVE_TIMEOUT_MS)).isNull();
+      }
+
+      // Recorded by the poll strategy and seen again by the receive, but counted once.
+      assertThat(errors.consecutiveFailures()).isEqualTo(1);
+      assertThat(sftp.pollUnderWay()).isFalse();
+    }
+  }
+
+  private boolean throwsOnConnectFailure(String sftpUri, RetrySettings retry) throws Exception {
     AtomicReference<Endpoint> prepared = new AtomicReference<>();
     try (CamelRuntime sftp =
-        CamelRuntime.receiving(contextFactory(), pollErrors, sftpUri, prepared::set)) {
+        CamelRuntime.receiving(
+            contextFactory(), new PollErrors(sftpUri, retry), sftpUri, prepared::set)) {
       assertThat(sftp.start(RECEIVE_TIMEOUT_MS)).isTrue();
       return ((RemoteFileEndpoint<?>) prepared.get())
           .getConfiguration()

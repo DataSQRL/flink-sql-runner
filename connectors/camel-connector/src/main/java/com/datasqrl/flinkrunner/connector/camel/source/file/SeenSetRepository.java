@@ -32,7 +32,8 @@ import org.apache.camel.support.service.ServiceSupport;
  * soon as it has received it, a file can't be delivered again while it is being read, which
  * ack-mode SFTP does.
  *
- * <p>Called on the fetcher thread, which runs the polling consumer's polls.
+ * <p>Camel calls {@link #contains} on the thread of its poll while it lists the location, and the
+ * fetcher waits for the poll's first file meanwhile; the fetcher calls the rest.
  */
 final class SeenSetRepository extends ServiceSupport implements IdempotentRepository {
 

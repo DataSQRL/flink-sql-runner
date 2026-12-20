@@ -88,6 +88,15 @@ public final class TestJmsBroker implements AutoCloseable {
         .getCount();
   }
 
+  /** How many consumers the queue has. */
+  public long consumers(String queue) throws Exception {
+    return broker
+        .getDestination(new ActiveMQQueue(queue))
+        .getDestinationStatistics()
+        .getConsumers()
+        .getCount();
+  }
+
   private Connection connect() throws Exception {
     return new ActiveMQConnectionFactory(openWire.getPublishableConnectString()).createConnection();
   }

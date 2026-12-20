@@ -191,8 +191,15 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
     /**
      * Makes the source bounded: it finishes after this many receives in a row return nothing. By
      * default the source is unbounded.
+     *
+     * @throws IllegalArgumentException if {@code stopAfterEmptyPolls} is not positive
      */
     public Builder<OUT, R> stopAfterEmptyPolls(int stopAfterEmptyPolls) {
+      // Zero is how the settings mark an unbounded source.
+      if (stopAfterEmptyPolls <= 0) {
+        throw new IllegalArgumentException(
+            "stopAfterEmptyPolls must be positive, got " + stopAfterEmptyPolls);
+      }
       this.stopAfterEmptyPolls = stopAfterEmptyPolls;
       return this;
     }
@@ -212,9 +219,6 @@ public final class CamelAckSource<R> extends CamelSource<R, AckSplit> {
       String endpointUri = Objects.requireNonNull(source.endpoint(), "endpoint()");
       if (maxPending <= 0) {
         throw new IllegalArgumentException("maxPending must be positive");
-      }
-      if (stopAfterEmptyPolls < 0) {
-        throw new IllegalArgumentException("stopAfterEmptyPolls must not be negative");
       }
       return new CamelAckSource<>(
           new AckSettings<>(

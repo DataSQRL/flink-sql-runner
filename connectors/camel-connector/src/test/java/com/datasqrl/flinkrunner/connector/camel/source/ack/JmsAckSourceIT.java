@@ -67,13 +67,19 @@ class JmsAckSourceIT {
       throws Exception {
     broker.send(QUEUE, "a", "b", "c");
 
-    // Without checkpoints nothing is safe to commit, so every message stays for redelivery.
-    assertThat(run(component, false, new Configuration(), stream -> stream))
+    // Without checkpoints nothing is safe to commit, so every message stays for redelivery. The
+    // bounded source waits for that commit, so the job is cancelled once it has every message.
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    assertThat(
+            env.fromSource(source(component), WatermarkStrategy.noWatermarks(), "camel")
+                .executeAndCollect(3))
         .containsExactlyInAnyOrder("a", "b", "c");
+    awaitNoConsumer();
     assertThat(broker.depth(QUEUE)).isEqualTo(3);
 
     // The same messages are delivered again, and the final checkpoint commits them.
-    assertThat(run(component, true, new Configuration(), stream -> stream))
+    assertThat(run(component, new Configuration(), stream -> stream))
         .containsExactlyInAnyOrder("a", "b", "c");
     awaitEmptyQueue();
   }
@@ -90,7 +96,6 @@ class JmsAckSourceIT {
     Set<String> records =
         run(
             component,
-            true,
             FailOnceAfterCheckpoint.withOneRestart(),
             stream ->
                 stream.map(
@@ -142,17 +147,38 @@ class JmsAckSourceIT {
     awaitEmptyQueue();
   }
 
+  @Test
+  void givenMoreMessagesThanTheBrokerPagesIn_whenRunningBounded_thenReadsThemAll()
+      throws Exception {
+    // ActiveMQ sends a consumer its default maxPageSize of 200 messages, and no more until some
+    // are committed: until then a receive returns nothing.
+    int messages = 500;
+    broker.send(
+        QUEUE, IntStream.range(0, messages).mapToObj(Integer::toString).toArray(String[]::new));
+
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(1);
+    // Far longer than the empty receives that end a bounded read.
+    env.enableCheckpointing(1_000);
+
+    CamelAckSource<String> source =
+        CamelAckSource.builder(new BodyAckSource(broker.endpointUri("jms", QUEUE), body -> body))
+            .fetchTimeout(Duration.ofMillis(100))
+            .stopAfterEmptyPolls(3)
+            .build();
+    try (CloseableIterator<String> results =
+        env.fromSource(source, WatermarkStrategy.noWatermarks(), "camel").executeAndCollect()) {
+      assertThat(CollectionUtil.iteratorToList(results)).hasSize(messages);
+    }
+    awaitEmptyQueue();
+  }
+
   private Set<String> run(
-      String component,
-      boolean checkpointing,
-      Configuration config,
-      UnaryOperator<DataStream<String>> pipeline)
+      String component, Configuration config, UnaryOperator<DataStream<String>> pipeline)
       throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(config);
     env.setParallelism(1);
-    if (checkpointing) {
-      env.enableCheckpointing(50);
-    }
+    env.enableCheckpointing(50);
 
     try (CloseableIterator<String> results =
         pipeline
@@ -170,6 +196,17 @@ class JmsAckSourceIT {
         .fetchTimeout(Duration.ofMillis(500))
         .stopAfterEmptyPolls(3)
         .build();
+  }
+
+  /** Waits until a cancelled job's consumer is gone and the broker can deliver its messages. */
+  private void awaitNoConsumer() throws Exception {
+    long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+    while (broker.consumers(QUEUE) > 0) {
+      if (System.nanoTime() > deadline) {
+        fail("the cancelled job's consumer is still subscribed");
+      }
+      Thread.sleep(50);
+    }
   }
 
   private void awaitEmptyQueue() throws Exception {

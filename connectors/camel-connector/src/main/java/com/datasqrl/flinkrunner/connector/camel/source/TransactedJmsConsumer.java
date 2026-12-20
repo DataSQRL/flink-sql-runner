@@ -134,6 +134,15 @@ final class TransactedJmsConsumer implements AutoCloseable {
   }
 
   /**
+   * Whether the transaction holds received messages that wait for their commit. A broker can hold
+   * further messages back until then, so a receive that returns nothing doesn't mean the queue is
+   * empty: ActiveMQ, for one, stops sending at its {@code maxPageSize}, 200 messages by default.
+   */
+  boolean holdsUncommitted() {
+    return unacknowledged.get() > 0;
+  }
+
+  /**
    * Counts exchanges that a completed checkpoint covers, and commits once every received message is
    * among them. A failed commit is logged, and the broker delivers the messages again. Called on
    * the acker thread; the runtime fails the source when this throws.
