@@ -25,20 +25,20 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import org.apache.flink.table.api.ValidationException;
-import org.apache.flink.table.functions.TableSemantics;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.inference.CallContext;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeFamily;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.utils.LogicalTypeChecks;
+import org.apache.flink.table.types.logical.utils.LogicalTypeUtils;
 import org.apache.flink.table.types.utils.TypeConversions;
 import org.apache.flink.types.ColumnList;
-import org.apache.flink.types.RowKind;
 
 /**
  * The validated, planning-time description of a {@link cel_evaluate} call.
@@ -73,6 +73,13 @@ public class CelEvaluatePlan implements Serializable {
   static final String OUTPUT_COLUMN = "cel_output";
   static final String ERROR_COLUMN = "cel_error";
 
+  /**
+   * The input columns, which the function copies into each output row. A time attribute column is a
+   * regular timestamp here, because only the framework's {@code rowtime} column is a time attribute
+   * in the output.
+   */
+  private final RowType inputColumns;
+
   /** The index of the input column that holds the CEL policy of each row. */
   private final int policyColumnIndex;
 
@@ -105,11 +112,19 @@ public class CelEvaluatePlan implements Serializable {
   public record PolicyVariable(String name, int columnIndex, LogicalType columnType)
       implements Serializable {}
 
-  /** The columns this function appends to the pass-through input columns. */
+  /** The input columns, followed by {@code cel_output} and {@code cel_error}. */
   public DataType outputDataType() {
-    return ROW(
-        FIELD(OUTPUT_COLUMN, TypeConversions.fromLogicalToDataType(outputType)),
-        FIELD(ERROR_COLUMN, STRING()));
+    var inputFields =
+        inputColumns.getFields().stream()
+            .map(
+                column ->
+                    FIELD(
+                        column.getName(), TypeConversions.fromLogicalToDataType(column.getType())));
+    var appendedFields =
+        Stream.of(
+            FIELD(OUTPUT_COLUMN, TypeConversions.fromLogicalToDataType(outputType)),
+            FIELD(ERROR_COLUMN, STRING()));
+    return ROW(Stream.concat(inputFields, appendedFields).toList());
   }
 
   /**
@@ -123,12 +138,13 @@ public class CelEvaluatePlan implements Serializable {
       throw new ValidationException("cel_evaluate: 'input' must be a table argument.");
     }
 
-    checkInsertOnly(callContext);
     checkOutputNames(inputType);
+    checkNoProcessingTime(inputType);
     var policyColumnIndex = policyColumnIndex(callContext, inputType);
     checkOnTime(callContext, inputType);
 
     return new CelEvaluatePlan(
+        (RowType) LogicalTypeUtils.removeTimeAttributes(inputType),
         policyColumnIndex,
         policyVariables(inputType, policyColumnIndex),
         unsupportedColumnTypes(inputType),
@@ -259,17 +275,6 @@ public class CelEvaluatePlan implements Serializable {
     return parseOutputType(outputTypeText, argumentName);
   }
 
-  private static void checkInsertOnly(CallContext callContext) {
-    var changelogMode =
-        callContext.getTableSemantics(ARG_INPUT).flatMap(TableSemantics::changelogMode);
-    if (changelogMode.isPresent() && !changelogMode.get().containsOnly(RowKind.INSERT)) {
-      throw new ValidationException(
-          "`input => TABLE ...`: the input table must be insert-only, but it produces "
-              + changelogMode.get()
-              + ".");
-    }
-  }
-
   private static void checkOutputNames(RowType inputType) {
     var collisions =
         List.of(OUTPUT_COLUMN, ERROR_COLUMN).stream()
@@ -283,8 +288,36 @@ public class CelEvaluatePlan implements Serializable {
   }
 
   /**
+   * The framework gives the function no value for a processing-time attribute, so the function
+   * cannot copy such a column into the output. Without this check, the job fails at its first row,
+   * because the output column is NOT NULL.
+   */
+  private static void checkNoProcessingTime(RowType inputType) {
+    var processingTimeColumn =
+        inputType.getFields().stream()
+            .filter(field -> LogicalTypeChecks.isProctimeAttribute(field.getType()))
+            .findFirst();
+    if (processingTimeColumn.isPresent()) {
+      throw new ValidationException(
+          "`input => TABLE ...`: the column '%1$s' is a processing-time attribute, which cel_evaluate cannot copy into the output. Cast it before cel_evaluate, for example CAST(%1$s AS %2$s)."
+              .formatted(
+                  processingTimeColumn.get().getName(),
+                  regularTimestampType(processingTimeColumn.get()).asSummaryString()));
+    }
+  }
+
+  /** The type of a time attribute column as a nullable regular timestamp, for a CAST. */
+  private static LogicalType regularTimestampType(RowType.RowField timeAttributeColumn) {
+    return LogicalTypeUtils.removeTimeAttributes(timeAttributeColumn.getType()).copy(true);
+  }
+
+  /**
    * Ensures event time is not silently dropped. The framework's {@code on_time} argument is only
    * visible during planning, when the call still carries the system arguments.
+   *
+   * <p>The framework allows {@code on_time} only for an insert-only input, and the changelog mode
+   * of the input is not known yet during this check. So the error also names the way to evaluate an
+   * input that changes: cast the column to a regular timestamp.
    */
   private static void checkOnTime(CallContext callContext, RowType inputType) {
     var argumentCount = callContext.getArgumentDataTypes().size();
@@ -295,7 +328,6 @@ public class CelEvaluatePlan implements Serializable {
     var rowtimeColumns =
         inputType.getFields().stream()
             .filter(field -> LogicalTypeChecks.isRowtimeAttribute(field.getType()))
-            .map(RowType.RowField::getName)
             .toList();
     if (rowtimeColumns.isEmpty()) {
       return;
@@ -306,10 +338,12 @@ public class CelEvaluatePlan implements Serializable {
             .getArgumentValue(argumentCount - SYSTEM_ARG_ON_TIME_OFFSET, ColumnList.class)
             .map(ColumnList::getNames)
             .orElse(List.of());
-    if (onTimeColumns.stream().noneMatch(rowtimeColumns::contains)) {
+    if (rowtimeColumns.stream().map(RowType.RowField::getName).noneMatch(onTimeColumns::contains)) {
+      var rowtimeColumn = rowtimeColumns.get(0);
       throw new ValidationException(
-          "`on_time`: the input has the event-time attribute '%s', so `on_time => DESCRIPTOR(%s)` must be supplied. Otherwise event time would be dropped."
-              .formatted(rowtimeColumns.get(0), rowtimeColumns.get(0)));
+          "`on_time`: the input has the event-time attribute '%1$s', so `on_time => DESCRIPTOR(%1$s)` must be supplied. Otherwise event time would be dropped. If the input is not insert-only, `on_time` is not available: cast the column instead, for example CAST(%1$s AS %2$s)."
+              .formatted(
+                  rowtimeColumn.getName(), regularTimestampType(rowtimeColumn).asSummaryString()));
     }
   }
 }
