@@ -181,6 +181,9 @@ jobs:
       contents: write
       packages: write
 
+    env:
+      PUSH_IMAGE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -234,6 +237,7 @@ jobs:
           fi
 
       - name: Log in to container registry
+        if: env.PUSH_IMAGE == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ (github.event_name == 'release' && github.event.action == 'created') && 'docker.io' || 'ghcr.io' }}
@@ -246,7 +250,7 @@ jobs:
           context: ./flink-sql-runner/target
           file: ./flink-sql-runner/target/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ env.PUSH_IMAGE == 'true' }}
           tags: ${{ steps.vars.outputs.image_tag }}
 
       - name: Rename jar file
