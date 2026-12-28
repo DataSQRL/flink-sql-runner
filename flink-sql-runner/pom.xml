@@ -537,6 +537,26 @@
         <version>${exec-maven-plugin.version}</version>
         <executions>
           <execution>
+            <id>build-docker-base-image</id>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <phase>package</phase>
+            <configuration>
+              <workingDirectory>${project.build.directory}</workingDirectory>
+              <executable>docker</executable>
+              <skip>${docker.base.skip}</skip>
+              <arguments>
+                <argument>build</argument>
+                <argument>--file</argument>
+                <argument>Dockerfile.base</argument>
+                <argument>--tag</argument>
+                <argument>flink-sql-runner-base</argument>
+                <argument>.</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <execution>
             <id>build-docker-image</id>
             <goals>
               <goal>exec</goal>
@@ -548,6 +568,8 @@
               <skip>${docker.skip}</skip>
               <arguments>
                 <argument>build</argument>
+                <argument>--build-arg</argument>
+                <argument>BASE_IMAGE=${docker.base.image}</argument>
                 <argument>--tag</argument>
                 <argument>flink-sql-runner</argument>
                 <argument>.</argument>

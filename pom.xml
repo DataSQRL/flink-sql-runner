@@ -87,6 +87,8 @@
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
     <docker.skip>${fast}</docker.skip>
+    <docker.base.skip>${docker.skip}</docker.base.skip>
+    <docker.base.image>flink-sql-runner-base</docker.base.image>
 
     <!-- Flink versions -->
     <flink.version>2.3.1</flink.version>
@@ -599,6 +601,7 @@
         <artifactId>maven-failsafe-plugin</artifactId>
         <version>${maven-surefire-plugin.version}</version>
         <configuration>
+          <forkCount>2</forkCount>
           <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
           <redirectTestOutputToFile>true</redirectTestOutputToFile>
         </configuration>
