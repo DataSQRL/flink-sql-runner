@@ -35,6 +35,7 @@
     <module>duckdb-connector</module>
     <module>kafka-safe-connector</module>
     <module>postgresql-connector</module>
+    <module>pinot-connector</module>
   </modules>
 
   <dependencies>
