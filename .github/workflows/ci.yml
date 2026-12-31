@@ -266,7 +266,7 @@ jobs:
       # uber jar, and library users get them, with their dependencies, from Maven.
       - name: Upload to GitHub Release
         if: github.event_name == 'release' && github.event.action == 'created'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           files: |
             flink-sql-runner/target/flink-sql-runner-${{ needs.cache-dependencies.outputs.project-version }}-${{ needs.cache-dependencies.outputs.flink-version-label }}.jar
